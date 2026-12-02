@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -46,21 +47,40 @@ func TestPutRejectsBadBody(t *testing.T) {
 	}
 }
 
-// failingBackend rejects every write, as a Raft follower will.
+// failingBackend fails every write, as when the disk is full.
 type failingBackend struct{}
 
 func (failingBackend) Get(string) (string, bool) { return "", false }
 
 func (failingBackend) Propose(context.Context, store.Command) (store.Result, error) {
-	return store.Result{}, errors.New("not the leader")
+	return store.Result{}, errors.New("write wal.log: no space left on device")
 }
 
-func TestWriteFailureIsUnavailable(t *testing.T) {
+func TestFailedWriteIs500(t *testing.T) {
 	h := New(failingBackend{})
-	if w := do(h, "PUT", `{"value":"x"}`); w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("put: got %d, want 503", w.Code)
+	w := do(h, "PUT", `{"value":"x"}`)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "could not save") {
+		t.Fatalf("put: got %d %s", w.Code, w.Body.String())
 	}
-	if w := do(h, "DELETE", ""); w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("delete: got %d, want 503", w.Code)
+	if strings.Contains(w.Body.String(), "no space") {
+		t.Fatal("disk error details leaked to the client")
+	}
+	if w := do(h, "DELETE", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("delete: got %d, want 500", w.Code)
+	}
+}
+
+func TestDurableBackend(t *testing.T) {
+	d, err := store.Open(filepath.Join(t.TempDir(), "wal.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	h := New(d)
+	if w := do(h, "PUT", `{"value":"ishika"}`); w.Code != http.StatusOK {
+		t.Fatalf("put: got %d", w.Code)
+	}
+	if w := do(h, "GET", ""); !strings.Contains(w.Body.String(), "ishika") {
+		t.Fatalf("get: got %s", w.Body.String())
 	}
 }

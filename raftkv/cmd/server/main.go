@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/raftkv/internal/config"
@@ -16,11 +17,14 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// Single-node mode: writes are applied straight to the store. Once Raft
-	// is in place, main opens the WAL in cfg.DataDir, starts a raft.Node,
-	// passes the node to server.New instead of server.Direct, and mounts the
-	// Raft RPC handler under /raft/.
-	backend := server.Direct(store.New())
+	// Single-node mode: every write is saved to the write-ahead log, then
+	// applied to the in-memory store, and the log is replayed on restart.
+	// Once Raft is in place, the Raft node takes over the log, becomes the
+	// backend, and its RPC handler is mounted under /raft/.
+	backend, err := store.Open(filepath.Join(cfg.DataDir, "wal.log"))
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/kv/", server.New(backend))
@@ -33,6 +37,8 @@ func main() {
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	log.Printf("%s listening on %s", cfg.NodeID, srv.Addr)
-	log.Fatal(srv.ListenAndServe())
+	log.Printf("%s listening on %s, data in %s", cfg.NodeID, srv.Addr, cfg.DataDir)
+	err = srv.ListenAndServe()
+	backend.Close()
+	log.Fatal(err)
 }

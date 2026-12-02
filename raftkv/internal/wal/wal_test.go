@@ -1,0 +1,82 @@
+package wal
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+// open opens the log at path and returns it with the records it replayed.
+func open(t *testing.T, path string) (*WAL, []string) {
+	t.Helper()
+	var got []string
+	w, err := Open(path, func(rec json.RawMessage) error {
+		got = append(got, string(rec))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w, got
+}
+
+func mustAppend(t *testing.T, w *WAL, rec any) {
+	t.Helper()
+	if err := w.Append(rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecordsSurviveReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "wal.log") // directory is created
+	w, got := open(t, path)
+	if len(got) != 0 {
+		t.Fatalf("new log replayed %v", got)
+	}
+	mustAppend(t, w, map[string]int{"n": 1})
+	mustAppend(t, w, "two\nlines")
+	w.Close()
+
+	w, got = open(t, path)
+	defer w.Close()
+	if want := []string{`{"n":1}`, `"two\nlines"`}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("replayed %q, want %q", got, want)
+	}
+}
+
+func TestHalfWrittenRecordIsDropped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	os.WriteFile(path, []byte("{\"a\":1}\n{\"b\":"), 0o644)
+
+	w, got := open(t, path)
+	if want := []string{`{"a":1}`}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("replayed %q, want %q", got, want)
+	}
+	mustAppend(t, w, map[string]int{"c": 3})
+	w.Close()
+
+	data, _ := os.ReadFile(path)
+	if want := "{\"a\":1}\n{\"c\":3}\n"; string(data) != want {
+		t.Fatalf("file = %q, want %q", data, want)
+	}
+}
+
+func TestDamagedRecordStopsOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	os.WriteFile(path, []byte("{\"a\":1}\nnot json\n{\"b\":2}\n"), 0o644)
+	if _, err := Open(path, func(json.RawMessage) error { return nil }); err == nil {
+		t.Fatal("expected an error for a damaged record")
+	}
+}
+
+func TestReplayErrorStopsOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	os.WriteFile(path, []byte("{\"a\":1}\n"), 0o644)
+	boom := errors.New("boom")
+	if _, err := Open(path, func(json.RawMessage) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("got %v, want boom", err)
+	}
+}
