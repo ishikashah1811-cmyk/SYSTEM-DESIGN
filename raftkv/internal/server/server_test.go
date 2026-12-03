@@ -21,7 +21,7 @@ func do(h http.Handler, method, body string) *httptest.ResponseRecorder {
 }
 
 func TestPutGetDelete(t *testing.T) {
-	h := New(Direct(store.New()))
+	h := New(Direct(store.New()), nil)
 
 	if w := do(h, "PUT", `{"value":"ishika"}`); w.Code != http.StatusOK {
 		t.Fatalf("put: got %d", w.Code)
@@ -41,7 +41,7 @@ func TestPutGetDelete(t *testing.T) {
 }
 
 func TestPutRejectsBadBody(t *testing.T) {
-	h := New(Direct(store.New()))
+	h := New(Direct(store.New()), nil)
 	for _, body := range []string{``, `not json`, `{}`, `{"value":null}`, `{"value":5}`} {
 		if w := do(h, "PUT", body); w.Code != http.StatusBadRequest {
 			t.Errorf("PUT %q: got %d, want 400", body, w.Code)
@@ -59,7 +59,7 @@ func (failingBackend) Propose(context.Context, store.Command) (store.Result, err
 }
 
 func TestFailedWriteIs500(t *testing.T) {
-	h := New(failingBackend{})
+	h := New(failingBackend{}, nil)
 	w := do(h, "PUT", `{"value":"x"}`)
 	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "could not save") {
 		t.Fatalf("put: got %d %s", w.Code, w.Body.String())
@@ -81,17 +81,21 @@ func (b errBackend) Propose(context.Context, store.Command) (store.Result, error
 	return store.Result{}, b.err
 }
 
-func TestWriteOnFollowerIs503(t *testing.T) {
-	h := New(errBackend{&raft.NotLeaderError{Leader: "node2"}})
+func TestFollowerWithoutPeersRefusesWrites(t *testing.T) {
+	h := New(errBackend{&raft.NotLeaderError{Leader: "node2"}}, nil)
 	w := do(h, "PUT", `{"value":"x"}`)
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"leader":"node2"`) {
 		t.Fatalf("put on a follower: got %d %s, want 503 naming node2", w.Code, w.Body.String())
+	}
+	h = New(errBackend{&raft.NotLeaderError{}}, nil)
+	if w := do(h, "PUT", `{"value":"x"}`); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "no leader") {
+		t.Fatalf("put with no leader: got %d %s, want 503", w.Code, w.Body.String())
 	}
 }
 
 func TestUnconfirmedWriteIs503(t *testing.T) {
 	for _, err := range []error{raft.ErrLeadershipLost, context.DeadlineExceeded} {
-		w := do(New(errBackend{err}), "DELETE", "")
+		w := do(New(errBackend{err}, nil), "DELETE", "")
 		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "may or may not") {
 			t.Errorf("%v: got %d %s, want 503", err, w.Code, w.Body.String())
 		}
@@ -127,7 +131,7 @@ func startSolo(t *testing.T, path string) (http.Handler, *raft.Node, func()) {
 			t.Fatalf("node never became leader: %+v", node.Status())
 		}
 	}
-	return New(Replicated(kv, node)), node, stop
+	return New(Replicated(kv, node), nil), node, stop
 }
 
 func TestReplicatedBackend(t *testing.T) {

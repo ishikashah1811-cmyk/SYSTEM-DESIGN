@@ -27,21 +27,31 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// Raft reaches the other nodes by URL. The HTTP API also needs to know
+	// which URL belongs to which node, to pass writes on to the leader.
+	peerURLs := map[string]string{}
+	var raftPeers []string
+	for _, p := range cfg.Peers {
+		peerURLs[p.ID] = p.URL
+		raftPeers = append(raftPeers, p.URL)
+	}
+
 	// Every node keeps its own copy of the store in memory. Writes go to the
-	// leader, which replicates them through the Raft log; each node applies
-	// a write to its copy once it is committed. The store is not saved to
-	// disk: after a restart it is rebuilt from the log.
+	// leader (a follower passes them on), which replicates them through the
+	// Raft log; each node applies a write to its copy once it is committed.
+	// The store is not saved to disk: after a restart it is rebuilt from the
+	// log.
 	kv := store.New()
 	node := raft.NewNode(raft.Config{
 		ID:                 cfg.NodeID,
-		Peers:              cfg.Peers,
+		Peers:              raftPeers,
 		HeartbeatInterval:  cfg.HeartbeatInterval,
 		ElectionTimeoutMin: cfg.ElectionTimeoutMin,
 		ElectionTimeoutMax: cfg.ElectionTimeoutMax,
 	}, raft.NewHTTPTransport(cfg.ElectionTimeoutMin), raftStorage, saved, server.ApplyTo(kv))
 
 	mux := http.NewServeMux()
-	mux.Handle("/kv/", server.New(server.Replicated(kv, node)))
+	mux.Handle("/kv/", server.New(server.Replicated(kv, node), peerURLs))
 	mux.Handle("/raft/", raft.NewHandler(node))
 	mux.Handle("GET /raft/status", raft.StatusHandler(node))
 

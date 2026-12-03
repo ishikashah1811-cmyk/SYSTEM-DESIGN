@@ -1,6 +1,7 @@
 # raftkv
 A replicated key-value store built on Raft. Three nodes elect a leader; every write goes to the
 leader, is copied to the others, and is confirmed once a majority of nodes have saved it to disk.
+Clients can send reads and writes to any node: a follower passes writes on to the leader.
 Every node keeps a full copy of the data, so the store keeps working, and loses nothing it
 confirmed, while any one of the three nodes is down.
 
@@ -18,9 +19,11 @@ A single node with no `PEERS` is a cluster of one: it elects itself and accepts 
 ## Run three nodes
 Start three nodes on one machine, each in its own terminal (Git Bash on Windows):
 
-    NODE_ID=node1 PORT=3001 PEERS=http://localhost:3002,http://localhost:3003 go run ./cmd/server
-    NODE_ID=node2 PORT=3002 PEERS=http://localhost:3001,http://localhost:3003 go run ./cmd/server
-    NODE_ID=node3 PORT=3003 PEERS=http://localhost:3001,http://localhost:3002 go run ./cmd/server
+    NODE_ID=node1 PORT=3001 PEERS=node2=http://localhost:3002,node3=http://localhost:3003 go run ./cmd/server
+    NODE_ID=node2 PORT=3002 PEERS=node1=http://localhost:3001,node3=http://localhost:3003 go run ./cmd/server
+    NODE_ID=node3 PORT=3003 PEERS=node1=http://localhost:3001,node2=http://localhost:3002 go run ./cmd/server
+
+`PEERS` names each of the other nodes and its address, so a node can find the leader by name.
 
 Once two are running, one of them logs `became leader with 2 of 3 votes` and the others log
 `following`. Ask any node what it believes:
@@ -32,24 +35,26 @@ Once two are running, one of them logs `became leader with 2 of 3 votes` and the
 committed. A new leader always starts its term with an empty entry, so after the first election
 both are 1.
 
-### Writes go to the leader
-Say node2 is the leader (port 3002):
-
-    curl -X PUT localhost:3002/kv/name -d '{"value":"ishika"}'
+### Send requests to any node
+    curl -X PUT localhost:3001/kv/name -d '{"value":"ishika"}'
     {"ok":true}
-
-Read it back from any node:
-
-    curl localhost:3001/kv/name
+    curl localhost:3002/kv/name
     curl localhost:3003/kv/name
 
-A write sent to a follower is refused, with the name of the leader to send it to:
-
-    curl -X PUT localhost:3001/kv/name -d '{"value":"x"}'
-    503 {"error":"this node is not the leader, send writes to the leader","leader":"node2"}
+Only the leader can add a write to the log. Say node2 is the leader: a write sent to node1 is
+passed on to node2 (node1 knows node2's address from `PEERS`), and node2's answer is passed back,
+so the client never needs to know which node leads. A passed-on write carries a
+`Raftkv-Forwarded` header, and a node never passes such a write on again, so a write cannot
+bounce between nodes that briefly disagree about the leader.
 
 Reads are answered by whichever node you ask, from its own copy. A follower can be a moment
 behind the leader.
+
+While the cluster is electing a new leader (about half a second after the leader fails), writes
+get a `503` asking to try again:
+
+    {"error":"there is no leader right now, an election may be in progress, try again"}
+    {"error":"could not reach the leader: the write may or may not have been saved, try again","leader":"node2"}
 
 ### Nothing confirmed is lost
 - Press Ctrl+C in the leader's terminal. Within about a second the other two elect a new leader,
@@ -65,8 +70,8 @@ To watch the same thing in a test, over real HTTP connections:
     go test ./internal/raft -run ThreeNodes -v
 
 ## How a write flows
-1. `PUT /kv/name` reaches the leader. The server turns it into a command,
-   `{"op":"put","key":"name","value":"ishika"}`.
+1. `PUT /kv/name` reaches the leader, straight from the client or passed on by a follower. The
+   server turns it into a command, `{"op":"put","key":"name","value":"ishika"}`.
 2. The leader appends the command to its log, saves it to `raft.log` (fsync), and sends it to
    both followers in `append-entries`.
 3. Each follower checks that its log matches the leader's up to that point, saves the entry
@@ -121,7 +126,7 @@ Environment variables, all optional:
 |---|---|---|
 | `NODE_ID` | `node1` | Name of this node |
 | `PORT` | `3001` | HTTP port |
-| `PEERS` | none | Comma-separated base URLs of the other nodes, e.g. `http://node2:3000` |
+| `PEERS` | none | The other nodes as `NODE_ID=URL`, comma-separated, e.g. `node2=http://node2:3000,node3=http://node3:3000` |
 | `DATA_DIR` | `data/<NODE_ID>` | Folder for `raft.log` |
 | `HEARTBEAT_INTERVAL` | `50ms` | How often the leader sends `append-entries` |
 | `ELECTION_TIMEOUT_MIN` / `_MAX` | `150ms` / `300ms` | Range for the random election timeout |
@@ -129,13 +134,14 @@ Environment variables, all optional:
 ## Layout
     cmd/server/        wiring: config -> raft.log -> Raft node -> HTTP API
     internal/config/   settings from environment variables
-    internal/server/   HTTP API; Replicated turns writes into Raft commands, ApplyTo applies them
+    internal/server/   HTTP API; passes writes on to the leader; Replicated turns writes into Raft
+                       commands, ApplyTo applies them
     internal/store/    key-value state machine: Apply one command, Get a value
     internal/raft/     consensus: leader election, log replication, commit, storage, HTTP transport
     internal/wal/      append-only JSON-lines file, fsync per batch, replayed on startup
 
-A write flows `server -> raft.Node.Propose -> raft.log + peers -> commit -> store.Apply` on every
-node. `raft` treats commands as opaque JSON and never imports `store`.
+A write flows `server (passed on to the leader if needed) -> raft.Node.Propose -> raft.log + peers
+-> commit -> store.Apply` on every node. `raft` treats commands as opaque JSON and never imports `store`.
 
 ## Roadmap
 - [x] Day 1: HTTP API over an in-memory store
@@ -143,3 +149,7 @@ node. `raft` treats commands as opaque JSON and never imports `store`.
 - [x] Day 3: send RequestVote and AppendEntries to peers over HTTP (`internal/raft/http_transport.go`)
 - [x] Days 4-9, part 1: leader election: election timer, voting rules, heartbeats, term and vote saved to disk
 - [x] Days 4-9, part 2: log replication and commit: writes go through the leader and are confirmed by a majority
+- [x] Followers pass writes on to the leader, so clients can use any node
+- [ ] Up-to-date reads (Raft section 8, ReadIndex)
+- [ ] Snapshots and log trimming (Raft section 7)
+- [ ] Crash testing and benchmarks

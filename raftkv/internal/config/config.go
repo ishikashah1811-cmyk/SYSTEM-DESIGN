@@ -13,8 +13,8 @@ import (
 type Config struct {
 	NodeID  string
 	Port    string
-	Peers   []string // base URLs of the other nodes, e.g. http://node2:3000
-	DataDir string   // where this node keeps its write-ahead log
+	Peers   []Peer // the other nodes
+	DataDir string // where this node keeps its write-ahead log
 
 	// Raft timing. Each election timeout is picked at random in
 	// [ElectionTimeoutMin, ElectionTimeoutMax).
@@ -22,6 +22,15 @@ type Config struct {
 	ElectionTimeoutMin time.Duration
 	ElectionTimeoutMax time.Duration
 }
+
+// Peer is another node in the cluster: its NODE_ID and the base URL it
+// can be reached at.
+type Peer struct {
+	ID  string
+	URL string // e.g. http://node2:3000
+}
+
+func (p Peer) String() string { return p.ID + "=" + p.URL }
 
 func env(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
@@ -50,21 +59,12 @@ func Load() (Config, error) {
 		Port:   env("PORT", "3001"),
 	}
 	cfg.DataDir = env("DATA_DIR", filepath.Join("data", cfg.NodeID))
-	if p := os.Getenv("PEERS"); p != "" {
-		for _, peer := range strings.Split(p, ",") {
-			peer = strings.TrimSpace(peer)
-			if peer == "" {
-				continue
-			}
-			u, err := url.Parse(peer)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				return Config{}, fmt.Errorf("config: PEERS entry %q is not a URL such as http://node2:3000", peer)
-			}
-			cfg.Peers = append(cfg.Peers, strings.TrimSuffix(peer, "/"))
-		}
+	peers, err := parsePeers(os.Getenv("PEERS"), cfg.NodeID)
+	if err != nil {
+		return Config{}, err
 	}
+	cfg.Peers = peers
 
-	var err error
 	if cfg.HeartbeatInterval, err = envDuration("HEARTBEAT_INTERVAL", 50*time.Millisecond); err != nil {
 		return Config{}, err
 	}
@@ -83,4 +83,29 @@ func Load() (Config, error) {
 			cfg.HeartbeatInterval, cfg.ElectionTimeoutMin)
 	}
 	return cfg, nil
+}
+
+// parsePeers reads PEERS, a comma-separated list of the other nodes written
+// as NODE_ID=URL, e.g. node2=http://node2:3000,node3=http://node3:3000.
+func parsePeers(list, self string) ([]Peer, error) {
+	var peers []Peer
+	seen := map[string]bool{self: true}
+	for _, entry := range strings.Split(list, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		id, rawURL, ok := strings.Cut(entry, "=")
+		id = strings.TrimSpace(id)
+		u, err := url.Parse(strings.TrimSpace(rawURL))
+		if !ok || id == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("config: PEERS entry %q should look like node2=http://node2:3000", entry)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("config: PEERS names %s twice, or names this node itself", id)
+		}
+		seen[id] = true
+		peers = append(peers, Peer{ID: id, URL: strings.TrimSuffix(u.String(), "/")})
+	}
+	return peers, nil
 }
