@@ -12,6 +12,10 @@
 // AppendEntries. Once a majority of nodes have stored an entry, it is
 // committed: it can never be lost or changed, and every node applies it to
 // its state machine in log order.
+//
+// Up-to-date reads (section 8): before a read, the leader confirms with a
+// majority that it is still the leader (ReadIndex), so it never answers
+// from stale data after a newer leader has taken over.
 package raft
 
 import (
@@ -54,10 +58,10 @@ func (e *NotLeaderError) Error() string {
 }
 
 var (
-	// ErrLeadershipLost means the node stopped being leader before the
-	// command committed. The command may still commit under the next
-	// leader, or it may be dropped.
-	ErrLeadershipLost = errors.New("raft: lost leadership before the command committed")
+	// ErrLeadershipLost means the node stopped being leader before it
+	// finished: a command may still commit under the next leader, or it may
+	// be dropped; a read was not confirmed.
+	ErrLeadershipLost = errors.New("raft: lost leadership before finishing")
 	ErrStopped        = errors.New("raft: node stopped")
 )
 
@@ -95,6 +99,16 @@ type Node struct {
 	matchIndex map[string]int  // per peer: highest index known to be stored there
 	waiters    map[int]*waiter // per log index: a Propose call waiting for it
 
+	// Every round of AppendEntries the leader sends gets a number. A peer
+	// that answers a message from round r in the leader's term still
+	// accepted this node as leader after round r began.
+	round      int
+	ackedRound map[string]int // per peer: latest round it answered
+
+	// changed is closed, and replaced, whenever something a waiting
+	// ReadIndex checks may have changed.
+	changed chan struct{}
+
 	stop     chan struct{}
 	stopOnce sync.Once
 	stopped  bool
@@ -129,6 +143,7 @@ func NewNode(cfg Config, t Transport, s Storage, saved State, apply ApplyFunc) *
 		log:         slices.Clone(saved.Log),
 		role:        Follower,
 		waiters:     make(map[int]*waiter),
+		changed:     make(chan struct{}),
 		stop:        make(chan struct{}),
 	}
 }
@@ -154,6 +169,7 @@ func (n *Node) Stop() {
 		n.mu.Lock()
 		n.stopped = true
 		n.failWaiters(ErrStopped)
+		n.notify()
 		n.mu.Unlock()
 		close(n.stop)
 	})
@@ -222,6 +238,90 @@ func (n *Node) Propose(ctx context.Context, command json.RawMessage) (any, error
 	default:
 		return nil, ctx.Err()
 	}
+}
+
+// ReadIndex returns once this node can answer a read with up-to-date data:
+// its state machine holds every command committed before ReadIndex was
+// called, so a read made after it returns sees all of them. Only the
+// leader can do this; any other node returns a *NotLeaderError.
+//
+// A leader that has been cut off from the others does not know that a
+// newer leader may already have committed more writes. So before
+// answering, it checks that a majority of nodes still accept it as leader
+// (Raft paper, section 8). If it cannot, ReadIndex fails when ctx ends.
+func (n *Node) ReadIndex(ctx context.Context) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.stopped {
+		return ErrStopped
+	}
+	if n.role != Leader {
+		return &NotLeaderError{Leader: n.leaderID}
+	}
+	term := n.currentTerm
+
+	// 1. A new leader has every committed entry, but may not yet know how
+	// far its log is committed. It knows once its first entry of this
+	// term, the no-op added at election, has committed.
+	if err := n.waitAsLeader(ctx, term, func() bool { return n.termAt(n.commitIndex) == term }); err != nil {
+		return err
+	}
+	readIndex := n.commitIndex
+
+	// 2. Confirm this node is still the leader: send a new round of
+	// AppendEntries and wait for a majority to answer it in this term.
+	n.sendAppendEntries()
+	round := n.round
+	if err := n.waitAsLeader(ctx, term, func() bool { return n.acked(round) }); err != nil {
+		return err
+	}
+
+	// 3. Wait until everything up to readIndex is applied. (The leader
+	// applies each entry as soon as it commits, so this returns at once.)
+	return n.waitAsLeader(ctx, term, func() bool { return n.lastApplied >= readIndex })
+}
+
+// acked reports whether a majority, counting this node, has answered round
+// or a later one. Caller holds n.mu.
+func (n *Node) acked(round int) bool {
+	count := 1
+	for _, peer := range n.cfg.Peers {
+		if n.ackedRound[peer] >= round {
+			count++
+		}
+	}
+	return count >= n.majority()
+}
+
+// waitAsLeader waits until done returns true, releasing n.mu while it
+// waits. It fails if ctx ends, the node stops, or it stops being leader of
+// term. Caller holds n.mu.
+func (n *Node) waitAsLeader(ctx context.Context, term int, done func() bool) error {
+	for {
+		switch {
+		case n.stopped:
+			return ErrStopped
+		case n.role != Leader || n.currentTerm != term:
+			return ErrLeadershipLost
+		case done():
+			return nil
+		case ctx.Err() != nil:
+			return ctx.Err()
+		}
+		changed := n.changed
+		n.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
+		n.mu.Lock()
+	}
+}
+
+// notify wakes every waitAsLeader call so it checks again. Caller holds n.mu.
+func (n *Node) notify() {
+	close(n.changed)
+	n.changed = make(chan struct{})
 }
 
 // run checks the timers several times per heartbeat: a leader sends
@@ -303,6 +403,7 @@ func (n *Node) becomeLeader(votes int) {
 	n.leaderID = n.cfg.ID
 	n.nextIndex = make(map[string]int)
 	n.matchIndex = make(map[string]int)
+	n.ackedRound = make(map[string]int)
 	for _, peer := range n.cfg.Peers {
 		n.nextIndex[peer] = len(n.log) + 1 // assume the peer is up to date until it says no
 		n.matchIndex[peer] = 0
@@ -326,11 +427,12 @@ func (n *Node) appendLocal(command json.RawMessage) int {
 	return index
 }
 
-// sendAppendEntries sends every peer the entries it is missing. A peer that
-// is up to date gets an empty message, which works as a heartbeat. Caller
-// holds n.mu.
+// sendAppendEntries starts a new round: it sends every peer the entries it
+// is missing. A peer that is up to date gets an empty message, which works
+// as a heartbeat. Caller holds n.mu.
 func (n *Node) sendAppendEntries() {
 	n.lastHeartbeat = time.Now()
+	n.round++
 	for _, peer := range n.cfg.Peers {
 		n.sendTo(peer)
 	}
@@ -358,7 +460,7 @@ func (n *Node) sendTo(peer string) {
 		Entries:      slices.Clone(missing[:count]), // a copy: it is sent after n.mu is released
 		LeaderCommit: n.commitIndex,
 	}
-	term := n.currentTerm
+	term, round := n.currentTerm, n.round
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
@@ -373,9 +475,16 @@ func (n *Node) sendTo(peer string) {
 		if n.stopped || n.seeTerm(reply.Term) {
 			return // a newer term means another leader took over
 		}
-		if n.role == Leader && n.currentTerm == term {
-			n.handleAppendReply(peer, args, reply)
+		if n.role != Leader || n.currentTerm != term {
+			return
 		}
+		// Any answer in this term, even a refusal because the logs differ,
+		// shows the peer still accepted this node as leader.
+		if round > n.ackedRound[peer] {
+			n.ackedRound[peer] = round
+			n.notify()
+		}
+		n.handleAppendReply(peer, args, reply)
 	}()
 }
 
@@ -420,6 +529,7 @@ func (n *Node) advanceCommit() {
 		if count >= n.majority() {
 			n.commitIndex = index
 			n.applyCommitted()
+			n.notify()
 			return
 		}
 	}
@@ -553,6 +663,7 @@ func (n *Node) seeTerm(term int) bool {
 	}
 	if n.role == Leader {
 		n.failWaiters(ErrLeadershipLost)
+		n.notify() // a waiting ReadIndex fails
 	}
 	n.role = Follower
 	n.currentTerm = term

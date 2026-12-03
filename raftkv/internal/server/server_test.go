@@ -52,7 +52,8 @@ func TestPutRejectsBadBody(t *testing.T) {
 // failingBackend fails every write, as when the disk is full.
 type failingBackend struct{}
 
-func (failingBackend) Get(string) (string, bool) { return "", false }
+func (failingBackend) Get(context.Context, string) (string, bool, error) { return "", false, nil }
+func (failingBackend) GetLocal(string) (string, bool)                    { return "", false }
 
 func (failingBackend) Propose(context.Context, store.Command) (store.Result, error) {
 	return store.Result{}, errors.New("write raft.log: no space left on device")
@@ -72,10 +73,13 @@ func TestFailedWriteIs500(t *testing.T) {
 	}
 }
 
-// errBackend fails every write with err.
+// errBackend fails every read and write with err. Its own copy of the
+// data, for stale reads, has one key: "local".
 type errBackend struct{ err error }
 
-func (errBackend) Get(string) (string, bool) { return "", false }
+func (b errBackend) Get(context.Context, string) (string, bool, error) { return "", false, b.err }
+
+func (errBackend) GetLocal(key string) (string, bool) { return "local value", key == "local" }
 
 func (b errBackend) Propose(context.Context, store.Command) (store.Result, error) {
 	return store.Result{}, b.err
@@ -99,6 +103,30 @@ func TestUnconfirmedWriteIs503(t *testing.T) {
 		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "may or may not") {
 			t.Errorf("%v: got %d %s, want 503", err, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestUnconfirmedReadIs503(t *testing.T) {
+	for _, err := range []error{raft.ErrLeadershipLost, context.DeadlineExceeded} {
+		w := do(New(errBackend{err}, nil), "GET", "")
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "could not confirm") {
+			t.Errorf("%v: got %d %s, want 503", err, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestStaleReadUsesLocalCopy(t *testing.T) {
+	// This backend cannot confirm anything, but its own copy still answers.
+	h := New(errBackend{context.DeadlineExceeded}, nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/kv/local?stale=true", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "local value") {
+		t.Fatalf("stale read: got %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/kv/other?stale=true", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("stale read of a missing key: got %d %s", w.Code, w.Body.String())
 	}
 }
 

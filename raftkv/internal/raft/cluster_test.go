@@ -541,3 +541,61 @@ func TestRestartWholeCluster(t *testing.T) {
 	c.propose(t, c.ids, `"d"`)
 	c.waitApplied(t, append(want, `"d"`), c.ids...)
 }
+
+func TestReadIndex(t *testing.T) {
+	c := newCluster(t, "n1", "n2", "n3")
+	c.start()
+	c.propose(t, c.ids, `"a"`)
+	leader := waitForLeader(t, c.nodes(c.ids...)...)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := c.node(leader.ID).ReadIndex(ctx); err != nil {
+		t.Fatalf("read on the leader: %v", err)
+	}
+	for _, id := range except(c.ids, leader.ID) {
+		var notLeader *NotLeaderError
+		if err := c.node(id).ReadIndex(ctx); !errors.As(err, &notLeader) || notLeader.Leader != leader.ID {
+			t.Fatalf("read on follower %s: got %v, want NotLeaderError naming %s", id, err, leader.ID)
+		}
+	}
+}
+
+func TestCutOffLeaderRefusesReads(t *testing.T) {
+	c := newCluster(t, "n1", "n2", "n3")
+	c.start()
+	c.propose(t, c.ids, `"a"`)
+	old := waitForLeader(t, c.nodes(c.ids...)...)
+
+	// Cut off, the old leader still thinks it leads, but it cannot get a
+	// majority to confirm that, so it must not answer reads.
+	c.net.partition(old.ID)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := c.node(old.ID).ReadIndex(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("read on the cut-off leader: got %v, want a timeout", err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- c.node(old.ID).ReadIndex(context.Background()) }()
+
+	// Meanwhile the others elect a new leader and commit a write the old
+	// leader has not seen. Reads there are fine.
+	rest := except(c.ids, old.ID)
+	c.propose(t, rest, `"b"`)
+	next := waitForLeader(t, c.nodes(rest...)...)
+	if err := c.node(next.ID).ReadIndex(context.Background()); err != nil {
+		t.Fatalf("read on the new leader: %v", err)
+	}
+
+	// Back on the network, the old leader learns of the newer term and
+	// gives up on the read that was waiting.
+	c.net.heal()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrLeadershipLost) {
+			t.Fatalf("waiting read on the old leader: got %v, want ErrLeadershipLost", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting read on the old leader never finished")
+	}
+}

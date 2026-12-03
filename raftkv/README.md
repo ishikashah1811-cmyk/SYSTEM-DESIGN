@@ -1,7 +1,8 @@
 # raftkv
 A replicated key-value store built on Raft. Three nodes elect a leader; every write goes to the
 leader, is copied to the others, and is confirmed once a majority of nodes have saved it to disk.
-Clients can send reads and writes to any node: a follower passes writes on to the leader.
+Clients can send reads and writes to any node: a follower passes them on to the leader. A read
+always returns the latest confirmed value, even right after a leader change.
 Every node keeps a full copy of the data, so the store keeps working, and loses nothing it
 confirmed, while any one of the three nodes is down.
 
@@ -41,20 +42,28 @@ both are 1.
     curl localhost:3002/kv/name
     curl localhost:3003/kv/name
 
-Only the leader can add a write to the log. Say node2 is the leader: a write sent to node1 is
-passed on to node2 (node1 knows node2's address from `PEERS`), and node2's answer is passed back,
-so the client never needs to know which node leads. A passed-on write carries a
-`Raftkv-Forwarded` header, and a node never passes such a write on again, so a write cannot
-bounce between nodes that briefly disagree about the leader.
+Only the leader can add a write to the log, and only the leader can vouch that its data is up
+to date. Say node2 is the leader: a request sent to node1 is passed on to node2 (node1 knows
+node2's address from `PEERS`), and node2's answer is passed back, so the client never needs to
+know which node leads. A passed-on request carries a `Raftkv-Forwarded` header, and a node never
+passes such a request on again, so it cannot bounce between nodes that briefly disagree about
+the leader.
 
-Reads are answered by whichever node you ask, from its own copy. A follower can be a moment
-behind the leader.
-
-While the cluster is electing a new leader (about half a second after the leader fails), writes
-get a `503` asking to try again:
+While the cluster is electing a new leader (about half a second after the leader fails),
+requests get a `503` asking to try again:
 
     {"error":"there is no leader right now, an election may be in progress, try again"}
     {"error":"could not reach the leader: the write may or may not have been saved, try again","leader":"node2"}
+
+### Up-to-date reads, or fast stale reads
+By default a read returns the latest confirmed value: it sees every write that finished before
+the read started, whichever node you send it to (see How a read works below).
+
+Add `?stale=true` to read the node's own copy instead. It answers at once and keeps working
+without a leader, but a follower's copy can be a moment behind, so it may miss the latest
+writes (etcd calls these serializable reads):
+
+    curl "localhost:3003/kv/name?stale=true"
 
 ### Nothing confirmed is lost
 - Press Ctrl+C in the leader's terminal. Within about a second the other two elect a new leader,
@@ -84,6 +93,24 @@ To watch the same thing in a test, over real HTTP connections:
 If a follower's log does not match (it was down, or kept entries from an old leader that never
 committed them), it replies no, with the index to retry from. The leader then sends the entries
 from there on, and the follower replaces anything that conflicts.
+
+## How a read works
+A leader cannot simply answer from its own copy. If it has been cut off from the others, they
+may already have elected a new leader and committed newer writes, and the old leader would not
+know. So before every read the leader (Raft paper, section 8, "ReadIndex"):
+
+1. Makes sure it knows what is committed: its first entry of the term, the empty entry it adds
+   when elected, must be committed.
+2. Notes its commit index, then sends a round of `append-entries` to the followers and waits
+   until a majority (counting itself) answer in its term. That proves no newer leader existed
+   when the read started, because a newer leader needs a majority's votes and a node that
+   voted for one would answer with the newer term.
+3. Answers from its copy, which already holds everything up to that commit index.
+
+A cut-off leader never gets step 2's answers, so after 5 seconds it replies
+`503 could not confirm this node is still the leader` instead of returning stale data. To see
+it, freeze both followers (`kill -STOP <pid>` on Linux or macOS) and read from the leader;
+`kill -CONT <pid>` brings them back.
 
 ## Node-to-node messages
 Nodes talk to each other with the two Raft messages, each a JSON POST over HTTP:
@@ -134,10 +161,11 @@ Environment variables, all optional:
 ## Layout
     cmd/server/        wiring: config -> raft.log -> Raft node -> HTTP API
     internal/config/   settings from environment variables
-    internal/server/   HTTP API; passes writes on to the leader; Replicated turns writes into Raft
-                       commands, ApplyTo applies them
+    internal/server/   HTTP API; passes requests on to the leader; Replicated turns writes into
+                       Raft commands and checks reads with ReadIndex; ApplyTo applies commands
     internal/store/    key-value state machine: Apply one command, Get a value
-    internal/raft/     consensus: leader election, log replication, commit, storage, HTTP transport
+    internal/raft/     consensus: leader election, log replication, commit, ReadIndex, storage,
+                       HTTP transport
     internal/wal/      append-only JSON-lines file, fsync per batch, replayed on startup
 
 A write flows `server (passed on to the leader if needed) -> raft.Node.Propose -> raft.log + peers
@@ -149,7 +177,7 @@ A write flows `server (passed on to the leader if needed) -> raft.Node.Propose -
 - [x] Day 3: send RequestVote and AppendEntries to peers over HTTP (`internal/raft/http_transport.go`)
 - [x] Days 4-9, part 1: leader election: election timer, voting rules, heartbeats, term and vote saved to disk
 - [x] Days 4-9, part 2: log replication and commit: writes go through the leader and are confirmed by a majority
-- [x] Followers pass writes on to the leader, so clients can use any node
-- [ ] Up-to-date reads (Raft section 8, ReadIndex)
+- [x] Followers pass requests on to the leader, so clients can use any node
+- [x] Up-to-date reads (Raft section 8, ReadIndex), plus `?stale=true` for fast local reads
 - [ ] Snapshots and log trimming (Raft section 7)
 - [ ] Crash testing and benchmarks

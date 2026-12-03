@@ -11,9 +11,9 @@ import (
 
 // Replicated returns the Backend for a node in a Raft cluster. A write
 // becomes a command in the Raft log; once a majority of nodes have saved it,
-// every node applies it to its own copy of the store (see ApplyTo). Reads
-// come from s, this node's copy, which on a follower may be a moment behind
-// the leader.
+// every node applies it to its own copy of the store, s (see ApplyTo). A
+// read is answered from s once the leader has confirmed s is up to date
+// (raft.Node.ReadIndex).
 func Replicated(s *store.Store, node *raft.Node) Backend {
 	return replicated{store: s, node: node}
 }
@@ -23,7 +23,15 @@ type replicated struct {
 	node  *raft.Node
 }
 
-func (r replicated) Get(key string) (string, bool) { return r.store.Get(key) }
+func (r replicated) Get(ctx context.Context, key string) (string, bool, error) {
+	if err := r.node.ReadIndex(ctx); err != nil {
+		return "", false, err
+	}
+	v, ok := r.store.Get(key)
+	return v, ok, nil
+}
+
+func (r replicated) GetLocal(key string) (string, bool) { return r.store.Get(key) }
 
 func (r replicated) Propose(ctx context.Context, cmd store.Command) (store.Result, error) {
 	// Never log a command the store would reject: every node would fail

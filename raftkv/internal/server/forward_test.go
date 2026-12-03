@@ -29,7 +29,7 @@ func send(t *testing.T, method, url, body string) (int, string) {
 	return resp.StatusCode, string(b)
 }
 
-func TestFollowerForwardsWrites(t *testing.T) {
+func TestFollowerForwardsRequests(t *testing.T) {
 	kv := store.New()
 	leader := httptest.NewServer(New(Direct(kv), nil))
 	defer leader.Close()
@@ -44,6 +44,13 @@ func TestFollowerForwardsWrites(t *testing.T) {
 	}
 	if v, ok := kv.Get("a/b"); !ok || v != "v" {
 		t.Fatalf("leader has %q, %v; want v", v, ok)
+	}
+	if code, body := send(t, "GET", url, ""); code != http.StatusOK || !strings.Contains(body, `"value":"v"`) {
+		t.Fatalf("get through the follower: %d %s", code, body)
+	}
+	// A stale read is answered from the follower's own copy.
+	if code, body := send(t, "GET", url+"?stale=true", ""); code != http.StatusNotFound {
+		t.Fatalf("stale get on the follower: %d %s, want 404 from its empty copy", code, body)
 	}
 	if code, body := send(t, "DELETE", url, ""); code != http.StatusOK || !strings.Contains(body, `"deleted":true`) {
 		t.Fatalf("delete through the follower: %d %s", code, body)
@@ -78,14 +85,19 @@ func TestLeaderUnreachable(t *testing.T) {
 	gone.Close() // nothing listens at this URL any more
 	h := New(errBackend{&raft.NotLeaderError{Leader: "node1"}}, map[string]string{"node1": gone.URL})
 	w := do(h, "PUT", `{"value":"x"}`)
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "could not reach the leader") {
-		t.Fatalf("got %d %s, want 503", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "could not reach the leader: the write may or may not") {
+		t.Fatalf("put: got %d %s, want 503", w.Code, w.Body.String())
+	}
+	w = do(h, "GET", "")
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "could not reach the leader, try again") {
+		t.Fatalf("get: got %d %s, want 503", w.Code, w.Body.String())
 	}
 }
 
-// TestWritesToAnyNode runs three real nodes, each with the key-value API
-// and Raft on one HTTP server, and sends writes to every one of them.
-func TestWritesToAnyNode(t *testing.T) {
+// TestAnyNodeServesLatestData runs three real nodes, each with the
+// key-value API and Raft on one HTTP server, and sends writes and reads to
+// every one of them.
+func TestAnyNodeServesLatestData(t *testing.T) {
 	ids := []string{"node1", "node2", "node3"}
 	servers := map[string]*httptest.Server{}
 	for _, id := range ids {
@@ -138,6 +150,19 @@ func TestWritesToAnyNode(t *testing.T) {
 		key := fmt.Sprintf("%s/kv/k%d", url(id), i)
 		if code, body := send(t, "PUT", key, fmt.Sprintf(`{"value":"from %s"}`, id)); code != http.StatusOK {
 			t.Fatalf("put on %s: %d %s", id, code, body)
+		}
+	}
+
+	// A read sent to any node right after a write, through any node, sees
+	// that write. Reading a follower's own copy could miss it.
+	for i := range 30 {
+		writeTo, readFrom := ids[i%3], ids[(i+1)%3]
+		value := fmt.Sprintf(`{"value":"v%d"}`, i)
+		if code, body := send(t, "PUT", url(writeTo)+"/kv/latest", value); code != http.StatusOK {
+			t.Fatalf("put on %s: %d %s", writeTo, code, body)
+		}
+		if code, body := send(t, "GET", url(readFrom)+"/kv/latest", ""); code != http.StatusOK || !strings.Contains(body, fmt.Sprintf(`"v%d"`, i)) {
+			t.Fatalf("read on %s right after writing v%d on %s: %d %s", readFrom, i, writeTo, code, body)
 		}
 	}
 

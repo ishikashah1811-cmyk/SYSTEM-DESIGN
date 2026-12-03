@@ -3,7 +3,9 @@ package raft
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -181,5 +183,56 @@ func TestSingleNodeElectsItselfAndCommits(t *testing.T) {
 	// The saved log holds the leader's empty first entry and then "x".
 	if log := st.saved().Log; len(log) != 2 || !isNoop(log[0].Command) || string(log[1].Command) != `"x"` {
 		t.Fatalf("saved log %v", log)
+	}
+}
+
+// switchTransport reaches no peer while down. While up, every peer answers
+// AppendEntries as a follower whose log matches.
+type switchTransport struct{ up atomic.Bool }
+
+func (*switchTransport) RequestVote(context.Context, string, RequestVoteArgs) (RequestVoteReply, error) {
+	return RequestVoteReply{}, errUnreachable
+}
+
+func (s *switchTransport) AppendEntries(_ context.Context, _ string, args AppendEntriesArgs) (AppendEntriesReply, error) {
+	if !s.up.Load() {
+		return AppendEntriesReply{}, errUnreachable
+	}
+	return AppendEntriesReply{Term: args.Term, Success: true}, nil
+}
+
+func TestReadIndexNeedsMajority(t *testing.T) {
+	tr := &switchTransport{}
+	cfg := testTiming
+	cfg.ID, cfg.Peers = "me", []string{"p1", "p2"}
+	n := NewNode(cfg, tr, &memStorage{}, State{}, nil)
+	n.Start()
+	defer n.Stop()
+	n.mu.Lock()
+	n.currentTerm = 1
+	n.becomeLeader(2) // as if p1 had voted for it
+	n.mu.Unlock()
+
+	read := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		return n.ReadIndex(ctx)
+	}
+	// Its no-op has not committed, so it cannot know what is committed.
+	if err := read(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("before any peer answers: got %v, want a timeout", err)
+	}
+	tr.up.Store(true)
+	if err := read(); err != nil {
+		t.Fatalf("with both peers answering: %v", err)
+	}
+	// Answers from before the read do not count: each read needs a new
+	// round of answers from a majority.
+	tr.up.Store(false)
+	if err := read(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("after the peers stop answering: got %v, want a timeout", err)
+	}
+	if s := n.Status(); s.Role != Leader {
+		t.Fatalf("it should still believe it leads: %+v", s)
 	}
 }

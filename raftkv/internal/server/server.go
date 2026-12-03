@@ -17,34 +17,44 @@ import (
 
 const (
 	maxBody = 1 << 20
-	// writeTimeout is how long a write waits to be committed before the
-	// client is told it could not be confirmed.
-	writeTimeout = 5 * time.Second
 
-	// forwardedHeader marks a write that a follower passed on to the
-	// leader. A node never passes such a write on again, so a write cannot
+	// requestTimeout is how long a write waits to be committed, or a read
+	// waits for the leader to confirm it still leads, before the client is
+	// told to try again.
+	requestTimeout = 5 * time.Second
+
+	// forwardedHeader marks a request that a follower passed on to the
+	// leader. A node never passes such a request on again, so it cannot
 	// bounce between nodes while they disagree about who leads.
 	forwardedHeader = "Raftkv-Forwarded"
 )
 
-// Backend is what the HTTP API needs from the rest of the node. Reads are
-// served from local state; writes go through Propose, which returns once the
-// command has been applied.
+// Backend is what the HTTP API needs from the rest of the node.
 //
-// The real server uses Replicated, where Propose returns only after a
-// majority of nodes have saved the command, and fails on a follower.
+// The real server uses Replicated: Get and Propose work only on the leader
+// and fail with a *raft.NotLeaderError elsewhere; Propose returns once a
+// majority of nodes have saved the command.
 type Backend interface {
-	Get(key string) (value string, ok bool)
+	// Get returns the latest value of key: it reflects every write that
+	// finished before Get was called.
+	Get(ctx context.Context, key string) (value string, ok bool, err error)
+	// GetLocal returns this node's own copy of key, which may be behind.
+	GetLocal(key string) (value string, ok bool)
 	Propose(ctx context.Context, cmd store.Command) (store.Result, error)
 }
 
-// Direct returns a Backend that applies writes straight to s, in memory only.
-// It is a simple backend for tests.
+// Direct returns a Backend that reads and writes s directly, in memory
+// only. It is a simple backend for tests.
 func Direct(s *store.Store) Backend { return direct{s} }
 
 type direct struct{ s *store.Store }
 
-func (d direct) Get(key string) (string, bool) { return d.s.Get(key) }
+func (d direct) Get(_ context.Context, key string) (string, bool, error) {
+	v, ok := d.s.Get(key)
+	return v, ok, nil
+}
+
+func (d direct) GetLocal(key string) (string, bool) { return d.s.Get(key) }
 
 func (d direct) Propose(_ context.Context, cmd store.Command) (store.Result, error) {
 	return d.s.Apply(cmd)
@@ -56,9 +66,10 @@ func reply(w http.ResponseWriter, status int, body any) {
 	json.NewEncoder(w).Encode(body)
 }
 
-// writeFailed reports a write that did not go through. Unexpected errors
-// are logged in full, and the client only gets msg.
-func writeFailed(w http.ResponseWriter, msg string, err error) {
+// failed reports a request that did not go through. Unexpected errors are
+// logged in full, and the client only gets msg.
+func failed(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	isRead := r.Method == http.MethodGet
 	var notLeader *raft.NotLeaderError
 	switch {
 	case errors.As(err, &notLeader) && notLeader.Leader == "":
@@ -67,8 +78,14 @@ func writeFailed(w http.ResponseWriter, msg string, err error) {
 		})
 	case errors.As(err, &notLeader):
 		reply(w, http.StatusServiceUnavailable, map[string]string{
-			"error":  "this node is not the leader, send writes to the leader",
+			"error":  "this node is not the leader, send requests to the leader",
 			"leader": notLeader.Leader,
+		})
+	case isRead && (errors.Is(err, raft.ErrLeadershipLost) || errors.Is(err, context.DeadlineExceeded)):
+		// The node could not confirm it still leads, so its data may be
+		// out of date: better no answer than a stale one.
+		reply(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "could not confirm this node is still the leader, try again",
 		})
 	case errors.Is(err, raft.ErrLeadershipLost), errors.Is(err, context.DeadlineExceeded):
 		// The command was logged but not committed in time. It may still
@@ -86,20 +103,20 @@ func writeFailed(w http.ResponseWriter, msg string, err error) {
 type api struct {
 	backend Backend
 	peers   map[string]string // node ID -> base URL of the other nodes
-	client  *http.Client      // for passing writes on to the leader
+	client  *http.Client      // for passing requests on to the leader
 }
 
 // New returns the HTTP handler for the key-value API. peers maps the other
 // nodes' IDs to their base URLs, such as "node2" -> "http://node2:3000". A
-// write that reaches a follower is passed on to the leader found there, so
-// clients can send writes to any node. With no peers, a follower refuses
-// writes instead.
+// request that reaches a follower is passed on to the leader found there,
+// so clients can send any request to any node. With no peers, a follower
+// refuses them instead.
 func New(b Backend, peers map[string]string) http.Handler {
 	a := &api{
 		backend: b,
 		peers:   peers,
-		// Long enough for the leader to give up on the write and say so.
-		client: &http.Client{Timeout: writeTimeout + time.Second},
+		// Long enough for the leader to give up on the request and say so.
+		client: &http.Client{Timeout: requestTimeout + time.Second},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /kv/{key}", a.get)
@@ -108,9 +125,24 @@ func New(b Backend, peers map[string]string) http.Handler {
 	return mux
 }
 
+// get answers with the latest value, from the leader. With ?stale=true it
+// answers at once from this node's own copy instead, which is faster and
+// works without a leader, but may miss the latest writes.
 func (a *api) get(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	value, ok := a.backend.Get(key)
+	var value string
+	var ok bool
+	if r.URL.Query().Get("stale") == "true" {
+		value, ok = a.backend.GetLocal(key)
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+		defer cancel()
+		var err error
+		if value, ok, err = a.backend.Get(ctx, key); err != nil {
+			a.forwardOrFail(w, r, nil, "could not read", err)
+			return
+		}
+	}
 	if !ok {
 		reply(w, http.StatusNotFound, map[string]string{"error": "key not found"})
 		return
@@ -146,43 +178,46 @@ func (a *api) delete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) propose(r *http.Request, cmd store.Command) (store.Result, error) {
-	ctx, cancel := context.WithTimeout(r.Context(), writeTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 	defer cancel()
 	return a.backend.Propose(ctx, cmd)
 }
 
-// forwardOrFail handles a write the backend did not accept. If this node
+// forwardOrFail handles a request the backend did not accept. If this node
 // is a follower that knows where the leader is, it sends the same request
 // there and passes the leader's answer back to the client. Otherwise it
 // reports the error.
 func (a *api) forwardOrFail(w http.ResponseWriter, r *http.Request, body []byte, msg string, err error) {
 	var notLeader *raft.NotLeaderError
 	if !errors.As(err, &notLeader) || r.Header.Get(forwardedHeader) != "" {
-		writeFailed(w, msg, err)
+		failed(w, r, msg, err)
 		return
 	}
 	leaderURL, ok := a.peers[notLeader.Leader]
 	if !ok {
-		writeFailed(w, msg, err)
+		failed(w, r, msg, err)
 		return
 	}
 
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, leaderURL+r.URL.EscapedPath(), bytes.NewReader(body))
 	if err != nil {
-		writeFailed(w, msg, err)
+		failed(w, r, msg, err)
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set(forwardedHeader, "1")
 	resp, err := a.client.Do(req)
 	if err != nil {
-		// Maybe the leader never got it, maybe it saved it and the answer
-		// was lost: this node cannot tell which.
-		log.Printf("passing a write on to leader %s: %v", notLeader.Leader, err)
-		reply(w, http.StatusServiceUnavailable, map[string]string{
-			"error":  "could not reach the leader: the write may or may not have been saved, try again",
-			"leader": notLeader.Leader,
-		})
+		log.Printf("passing a %s on to leader %s: %v", r.Method, notLeader.Leader, err)
+		answer := "could not reach the leader, try again"
+		if r.Method != http.MethodGet {
+			// Maybe the leader never got the write, maybe it saved it and
+			// the answer was lost: this node cannot tell which.
+			answer = "could not reach the leader: the write may or may not have been saved, try again"
+		}
+		reply(w, http.StatusServiceUnavailable, map[string]string{"error": answer, "leader": notLeader.Leader})
 		return
 	}
 	defer resp.Body.Close()
