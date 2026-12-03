@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,7 +51,17 @@ func Load() (Config, error) {
 	}
 	cfg.DataDir = env("DATA_DIR", filepath.Join("data", cfg.NodeID))
 	if p := os.Getenv("PEERS"); p != "" {
-		cfg.Peers = strings.Split(p, ",")
+		for _, peer := range strings.Split(p, ",") {
+			peer = strings.TrimSpace(peer)
+			if peer == "" {
+				continue
+			}
+			u, err := url.Parse(peer)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return Config{}, fmt.Errorf("config: PEERS entry %q is not a URL such as http://node2:3000", peer)
+			}
+			cfg.Peers = append(cfg.Peers, strings.TrimSuffix(peer, "/"))
+		}
 	}
 
 	var err error
