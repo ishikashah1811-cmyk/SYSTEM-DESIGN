@@ -131,7 +131,8 @@ func TestStaleReadUsesLocalCopy(t *testing.T) {
 }
 
 // startSolo starts a one-node Raft cluster on the log file at path and
-// returns its HTTP handler once it is leader and has applied its log.
+// returns its HTTP handler once it is leader and has applied its log. It
+// takes a snapshot every 2 entries.
 func startSolo(t *testing.T, path string) (http.Handler, *raft.Node, func()) {
 	t.Helper()
 	storage, saved, err := raft.OpenFileStorage(path)
@@ -139,12 +140,16 @@ func startSolo(t *testing.T, path string) (http.Handler, *raft.Node, func()) {
 		t.Fatal(err)
 	}
 	kv := store.New()
-	node := raft.NewNode(raft.Config{
+	node, err := raft.NewNode(raft.Config{
 		ID:                 "solo",
 		HeartbeatInterval:  10 * time.Millisecond,
 		ElectionTimeoutMin: 50 * time.Millisecond,
 		ElectionTimeoutMax: 100 * time.Millisecond,
-	}, nil, storage, saved, ApplyTo(kv))
+		SnapshotThreshold:  2,
+	}, nil, storage, saved, StateMachine(kv))
+	if err != nil {
+		t.Fatal(err)
+	}
 	node.Start()
 	stop := func() {
 		node.Stop()
@@ -182,9 +187,12 @@ func TestReplicatedBackend(t *testing.T) {
 	}
 	stop()
 
-	// After a restart the store is rebuilt from the log.
-	h, _, stop = startSolo(t, path)
+	// After a restart the store is rebuilt from the snapshot and the log.
+	h, node, stop = startSolo(t, path)
 	defer stop()
+	if s := node.Status(); s.SnapshotIndex == 0 {
+		t.Fatalf("restarted without a snapshot: %+v", s)
+	}
 	if w := do(h, "GET", ""); !strings.Contains(w.Body.String(), "ishika") {
 		t.Fatalf("get after restart: got %d %s", w.Code, w.Body.String())
 	}

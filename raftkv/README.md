@@ -4,7 +4,8 @@ leader, is copied to the others, and is confirmed once a majority of nodes have 
 Clients can send reads and writes to any node: a follower passes them on to the leader. A read
 always returns the latest confirmed value, even right after a leader change.
 Every node keeps a full copy of the data, so the store keeps working, and loses nothing it
-confirmed, while any one of the three nodes is down.
+confirmed, while any one of the three nodes is down. Snapshots keep each node's log file short,
+however many writes it has seen.
 
 ## Run
     go test ./...
@@ -30,11 +31,11 @@ Once two are running, one of them logs `became leader with 2 of 3 votes` and the
 `following`. Ask any node what it believes:
 
     curl localhost:3001/raft/status
-    {"id":"node1","role":"follower","term":1,"leader":"node2","lastIndex":1,"commitIndex":1}
+    {"id":"node1","role":"follower","term":1,"leader":"node2","lastIndex":1,"commitIndex":1,"snapshotIndex":0}
 
-`lastIndex` is how many entries the node's log holds, and `commitIndex` how many of them are
+`lastIndex` is the index of the node's last log entry, and `commitIndex` the last one known to be
 committed. A new leader always starts its term with an empty entry, so after the first election
-both are 1.
+both are 1. `snapshotIndex` is where the node's latest snapshot ends (see Snapshots below).
 
 ### Send requests to any node
     curl -X PUT localhost:3001/kv/name -d '{"value":"ishika"}'
@@ -119,6 +120,7 @@ Nodes talk to each other with the two Raft messages, each a JSON POST over HTTP:
 |---|---|---|
 | `/raft/request-vote` | a candidate | "vote for me in this term" |
 | `/raft/append-entries` | the leader | "add these log entries", or with none, "I am still the leader" |
+| `/raft/install-snapshot` | the leader | "the entries you need are gone: here is my snapshot instead" |
 
 The leader sends `append-entries` every 50ms, and right away when there is a new write. A node
 that hears nothing from a leader for 150-300ms starts an election with `request-vote`. A node
@@ -138,8 +140,34 @@ index replaces the one there and everything after it. Each change is flushed to 
 before the node acts on it. A half-written last line, left by a crash in the middle of a write,
 is dropped on startup.
 
-The key-value map itself is only kept in memory. On startup it is empty and is rebuilt by
-applying the committed entries again, as soon as the node learns which entries are committed.
+The key-value map itself is kept in memory. On startup it is rebuilt from the latest snapshot
+and the committed entries after it.
+
+## Snapshots
+Without them, `raft.log` would keep every write ever made, and a restart would replay them all.
+So every `SNAPSHOT_THRESHOLD` applied entries (1000 by default), each node on its own (Raft
+paper, section 7):
+
+1. Saves its whole key-value map as a snapshot, with the index and term of the last entry the
+   snapshot covers.
+2. Rewrites `raft.log` to hold just its term and vote, the snapshot, and the entries after it.
+   The new file is written to `raft.log.tmp`, flushed to disk and renamed over `raft.log`, so a
+   crash at any moment leaves either the whole old file or the whole new one.
+
+After a snapshot up to index 10, the file looks like this:
+
+    {"term":1,"votedFor":"node3"}
+    {"snapshot":{"index":10,"term":1,"data":{"k1":"v1","k2":"v2","k3":"v3"}}}
+    {"index":11,"entry":{"term":1,"command":{"op":"put","key":"k4","value":"v4"}}}
+
+Log indexes keep counting from where the snapshot ends. A follower that was down for a while may
+need entries the leader has already dropped. The leader then sends it the snapshot with
+`install-snapshot`; the follower replaces its map with it, keeps any of its own entries that come
+after it, and continues from there with `append-entries`.
+
+To watch it, start the three nodes with `SNAPSHOT_THRESHOLD=5` in front of each command, write a
+dozen keys, and look at `data/node1/raft.log`. Then stop one follower, write 20 more keys, and
+start it again: the leader logs `installed a snapshot up to index ...` for it.
 
 ## Run three nodes with Docker
     docker compose up --build
@@ -157,16 +185,20 @@ Environment variables, all optional:
 | `DATA_DIR` | `data/<NODE_ID>` | Folder for `raft.log` |
 | `HEARTBEAT_INTERVAL` | `50ms` | How often the leader sends `append-entries` |
 | `ELECTION_TIMEOUT_MIN` / `_MAX` | `150ms` / `300ms` | Range for the random election timeout |
+| `SNAPSHOT_THRESHOLD` | `1000` | Take a snapshot after this many new entries; `0` turns snapshots off |
 
 ## Layout
     cmd/server/        wiring: config -> raft.log -> Raft node -> HTTP API
     internal/config/   settings from environment variables
     internal/server/   HTTP API; passes requests on to the leader; Replicated turns writes into
-                       Raft commands and checks reads with ReadIndex; ApplyTo applies commands
-    internal/store/    key-value state machine: Apply one command, Get a value
-    internal/raft/     consensus: leader election, log replication, commit, ReadIndex, storage,
-                       HTTP transport
-    internal/wal/      append-only JSON-lines file, fsync per batch, replayed on startup
+                       Raft commands and checks reads with ReadIndex; StateMachine connects the
+                       store to Raft
+    internal/store/    key-value state machine: Apply one command, Get a value, Snapshot and
+                       Restore the whole map
+    internal/raft/     consensus: leader election, log replication, commit, ReadIndex,
+                       snapshots, storage, HTTP transport
+    internal/wal/      JSON-lines file: append with fsync per batch, replay on startup, rewrite
+                       atomically
 
 A write flows `server (passed on to the leader if needed) -> raft.Node.Propose -> raft.log + peers
 -> commit -> store.Apply` on every node. `raft` treats commands as opaque JSON and never imports `store`.
@@ -179,5 +211,5 @@ A write flows `server (passed on to the leader if needed) -> raft.Node.Propose -
 - [x] Days 4-9, part 2: log replication and commit: writes go through the leader and are confirmed by a majority
 - [x] Followers pass requests on to the leader, so clients can use any node
 - [x] Up-to-date reads (Raft section 8, ReadIndex), plus `?stale=true` for fast local reads
-- [ ] Snapshots and log trimming (Raft section 7)
+- [x] Snapshots and log trimming (Raft section 7), with `install-snapshot` for followers that fall behind
 - [ ] Crash testing and benchmarks

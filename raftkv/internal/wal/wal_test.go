@@ -68,6 +68,31 @@ func TestAppendSeveralAtOnce(t *testing.T) {
 	}
 }
 
+func TestRewriteReplacesEverything(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, _ := open(t, path)
+	mustAppend(t, w, 1)
+	mustAppend(t, w, 2)
+	if err := w.Rewrite("a", "b"); err != nil {
+		t.Fatal(err)
+	}
+	mustAppend(t, w, "c") // appends go after the new records
+	w.Close()
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temporary file left behind: %v", err)
+	}
+
+	os.WriteFile(path+".tmp", []byte("half a rewrite"), 0o644) // as after a crash
+	w, got := open(t, path)
+	defer w.Close()
+	if want := []string{`"a"`, `"b"`, `"c"`}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("replayed %q, want %q", got, want)
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("leftover temporary file not removed: %v", err)
+	}
+}
+
 func TestHalfWrittenRecordIsDropped(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal.log")
 	os.WriteFile(path, []byte("{\"a\":1}\n{\"b\":"), 0o644)

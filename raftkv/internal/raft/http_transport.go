@@ -11,38 +11,51 @@ import (
 	"time"
 )
 
-// Paths of the two RPCs. A peer's address is its base URL, such as
+// Paths of the RPCs. A peer's address is its base URL, such as
 // "http://node2:3000", and each RPC is a JSON POST to base URL + path.
 const (
-	requestVotePath   = "/raft/request-vote"
-	appendEntriesPath = "/raft/append-entries"
+	requestVotePath     = "/raft/request-vote"
+	appendEntriesPath   = "/raft/append-entries"
+	installSnapshotPath = "/raft/install-snapshot"
 )
 
 const (
-	maxArgsBody  = 16 << 20 // AppendEntries batches must stay under this
-	maxReplyBody = 64 << 10 // replies are a few fields
+	maxArgsBody     = 16 << 20  // AppendEntries batches must stay under this
+	maxSnapshotBody = 512 << 20 // a snapshot holds the whole store
+	maxReplyBody    = 64 << 10  // replies are a few fields
 )
 
 // HTTPTransport sends RPCs to peers as JSON over HTTP.
 type HTTPTransport struct {
-	client *http.Client
+	client  *http.Client
+	timeout time.Duration
 }
 
 var _ Transport = (*HTTPTransport)(nil)
 
-// NewHTTPTransport returns a transport whose calls give up after timeout,
-// even if the caller's context allows longer. Connections to peers are
-// kept open and reused between calls.
+// NewHTTPTransport returns a transport whose RequestVote and AppendEntries
+// calls give up after timeout, even if the caller's context allows longer.
+// InstallSnapshot, which can carry a lot of data, only stops when its
+// context ends. Connections to peers are kept open and reused between
+// calls.
 func NewHTTPTransport(timeout time.Duration) *HTTPTransport {
-	return &HTTPTransport{client: &http.Client{Timeout: timeout}}
+	return &HTTPTransport{client: &http.Client{}, timeout: timeout}
 }
 
 func (t *HTTPTransport) RequestVote(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
 	return post[RequestVoteReply](ctx, t.client, peer, requestVotePath, args)
 }
 
 func (t *HTTPTransport) AppendEntries(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
 	return post[AppendEntriesReply](ctx, t.client, peer, appendEntriesPath, args)
+}
+
+func (t *HTTPTransport) InstallSnapshot(ctx context.Context, peer string, args InstallSnapshotArgs) (InstallSnapshotReply, error) {
+	return post[InstallSnapshotReply](ctx, t.client, peer, installSnapshotPath, args)
 }
 
 func post[R any](ctx context.Context, client *http.Client, peer, path string, args any) (R, error) {
@@ -76,11 +89,12 @@ func post[R any](ctx context.Context, client *http.Client, peer, path string, ar
 	return reply, nil
 }
 
-// Receiver answers the two RPCs. *Node is the real one; tests can supply
+// Receiver answers the RPCs. *Node is the real one; tests can supply
 // their own.
 type Receiver interface {
 	HandleRequestVote(RequestVoteArgs) RequestVoteReply
 	HandleAppendEntries(AppendEntriesArgs) AppendEntriesReply
+	HandleInstallSnapshot(InstallSnapshotArgs) InstallSnapshotReply
 }
 
 var _ Receiver = (*Node)(nil)
@@ -89,8 +103,9 @@ var _ Receiver = (*Node)(nil)
 // request, passes it to r and sends back r's reply. Mount it at /raft/.
 func NewHandler(r Receiver) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+requestVotePath, serve(r.HandleRequestVote))
-	mux.HandleFunc("POST "+appendEntriesPath, serve(r.HandleAppendEntries))
+	mux.HandleFunc("POST "+requestVotePath, serve(r.HandleRequestVote, maxArgsBody))
+	mux.HandleFunc("POST "+appendEntriesPath, serve(r.HandleAppendEntries, maxArgsBody))
+	mux.HandleFunc("POST "+installSnapshotPath, serve(r.HandleInstallSnapshot, maxSnapshotBody))
 	return mux
 }
 
@@ -102,10 +117,10 @@ func StatusHandler(n *Node) http.Handler {
 	})
 }
 
-func serve[A, R any](handle func(A) R) http.HandlerFunc {
+func serve[A, R any](handle func(A) R, maxBody int64) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var args A
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxArgsBody)).Decode(&args); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&args); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}

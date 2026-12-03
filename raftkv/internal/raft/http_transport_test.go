@@ -18,6 +18,7 @@ type echoReceiver struct {
 	mu   sync.Mutex
 	vote RequestVoteArgs
 	app  AppendEntriesArgs
+	snap InstallSnapshotArgs
 }
 
 func (e *echoReceiver) HandleRequestVote(a RequestVoteArgs) RequestVoteReply {
@@ -32,6 +33,13 @@ func (e *echoReceiver) HandleAppendEntries(a AppendEntriesArgs) AppendEntriesRep
 	defer e.mu.Unlock()
 	e.app = a
 	return AppendEntriesReply{Term: a.Term, Success: len(a.Entries) > 0}
+}
+
+func (e *echoReceiver) HandleInstallSnapshot(a InstallSnapshotArgs) InstallSnapshotReply {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.snap = a
+	return InstallSnapshotReply{Term: a.Term, Success: true}
 }
 
 func TestHTTPRoundTrip(t *testing.T) {
@@ -66,6 +74,20 @@ func TestHTTPRoundTrip(t *testing.T) {
 	}
 	if want := (AppendEntriesReply{Term: 3, Success: true}); ar != want {
 		t.Fatalf("reply %+v, want %+v", ar, want)
+	}
+
+	snap := InstallSnapshotArgs{Term: 4, LeaderID: "node1", Snapshot: Snapshot{
+		Index: 40, Term: 3, Data: json.RawMessage(`{"name":"Ishika"}`),
+	}}
+	sr, err := tr.InstallSnapshot(ctx, peer.URL, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(recv.snap, snap) {
+		t.Fatalf("peer got %+v, want %+v", recv.snap, snap)
+	}
+	if want := (InstallSnapshotReply{Term: 4, Success: true}); sr != want {
+		t.Fatalf("reply %+v, want %+v", sr, want)
 	}
 }
 
@@ -145,7 +167,7 @@ func TestThreeNodesOverHTTP(t *testing.T) {
 			ElectionTimeoutMax: 200 * time.Millisecond,
 		}
 		apps[id] = &recorder{}
-		n := NewNode(cfg, NewHTTPTransport(cfg.ElectionTimeoutMin), &memStorage{}, State{}, apps[id].apply)
+		n := mustNode(NewNode(cfg, NewHTTPTransport(cfg.ElectionTimeoutMin), &memStorage{}, State{}, apps[id]))
 		mux := http.NewServeMux()
 		mux.Handle("/raft/", NewHandler(n))
 		mux.Handle("GET /raft/status", StatusHandler(n))

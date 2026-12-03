@@ -43,6 +43,15 @@ func isNoop(command json.RawMessage) bool {
 	return len(command) == 0 || string(command) == "null"
 }
 
+// Snapshot is the state machine as it was after applying every entry up to
+// Index. Once a node has one, it no longer needs those entries and drops
+// them from its log.
+type Snapshot struct {
+	Index int             `json:"index"` // the last log index it covers; 0 means no snapshot
+	Term  int             `json:"term"`  // the term of that entry
+	Data  json.RawMessage `json:"data"`  // from StateMachine.Snapshot
+}
+
 type RequestVoteArgs struct {
 	Term         int    `json:"term"`
 	CandidateID  string `json:"candidateId"`
@@ -71,4 +80,20 @@ type AppendEntriesReply struct {
 	// On failure, where the follower's log stops matching: the leader
 	// retries from this index instead of going back one entry at a time.
 	ConflictIndex int `json:"conflictIndex,omitempty"`
+}
+
+// InstallSnapshotArgs carries the leader's snapshot to a follower that needs
+// entries the leader has already dropped (Raft paper, section 7). It is
+// sent in one piece, rather than in chunks as in the paper.
+type InstallSnapshotArgs struct {
+	Term     int      `json:"term"`
+	LeaderID string   `json:"leaderId"`
+	Snapshot Snapshot `json:"snapshot"`
+}
+
+type InstallSnapshotReply struct {
+	Term int `json:"term"` // receiver's currentTerm, so the leader can update itself
+	// Success means the follower now holds everything up to the snapshot's
+	// index: it installed the snapshot, or already had all of it.
+	Success bool `json:"success"`
 }

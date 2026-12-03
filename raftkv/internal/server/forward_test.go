@@ -123,7 +123,10 @@ func TestAnyNodeServesLatestData(t *testing.T) {
 			ElectionTimeoutMax: 200 * time.Millisecond,
 		}
 		stores[id] = store.New()
-		node := raft.NewNode(cfg, raft.NewHTTPTransport(cfg.ElectionTimeoutMin), memStorage{}, raft.State{}, ApplyTo(stores[id]))
+		node, err := raft.NewNode(cfg, raft.NewHTTPTransport(cfg.ElectionTimeoutMin), memStorage{}, raft.State{}, StateMachine(stores[id]))
+		if err != nil {
+			t.Fatal(err)
+		}
 		mux := http.NewServeMux()
 		mux.Handle("/kv/", New(Replicated(stores[id], node), peers))
 		mux.Handle("/raft/", raft.NewHandler(node))
@@ -189,3 +192,4 @@ type memStorage struct{}
 
 func (memStorage) SaveTermAndVote(int, string) error      { return nil }
 func (memStorage) SaveEntries(int, []raft.LogEntry) error { return nil }
+func (memStorage) SaveAll(raft.State) error               { return nil }

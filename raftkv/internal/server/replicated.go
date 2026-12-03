@@ -11,7 +11,7 @@ import (
 
 // Replicated returns the Backend for a node in a Raft cluster. A write
 // becomes a command in the Raft log; once a majority of nodes have saved it,
-// every node applies it to its own copy of the store, s (see ApplyTo). A
+// every node applies it to its own copy of the store, s (see StateMachine). A
 // read is answered from s once the leader has confirmed s is up to date
 // (raft.Node.ReadIndex).
 func Replicated(s *store.Store, node *raft.Node) Backend {
@@ -54,21 +54,30 @@ func (r replicated) Propose(ctx context.Context, cmd store.Command) (store.Resul
 	return a.result, a.err
 }
 
-// applied is what ApplyTo returns for each command.
+// applied is what the state machine returns for each command.
 type applied struct {
 	result store.Result
 	err    error
 }
 
-// ApplyTo returns the function a raft.Node calls for each committed
-// command: it decodes the command and applies it to s.
-func ApplyTo(s *store.Store) raft.ApplyFunc {
-	return func(command json.RawMessage) any {
-		var cmd store.Command
-		if err := json.Unmarshal(command, &cmd); err != nil {
-			return applied{err: err}
-		}
-		res, err := s.Apply(cmd)
-		return applied{result: res, err: err}
-	}
+// StateMachine returns s as the state machine a raft.Node replicates: it
+// decodes each committed command and applies it to s, and saves or
+// replaces all of s for snapshots.
+func StateMachine(s *store.Store) raft.StateMachine {
+	return machine{s}
 }
+
+type machine struct{ store *store.Store }
+
+func (m machine) Apply(command json.RawMessage) any {
+	var cmd store.Command
+	if err := json.Unmarshal(command, &cmd); err != nil {
+		return applied{err: err}
+	}
+	res, err := m.store.Apply(cmd)
+	return applied{result: res, err: err}
+}
+
+func (m machine) Snapshot() (json.RawMessage, error) { return m.store.Snapshot() }
+
+func (m machine) Restore(data json.RawMessage) error { return m.store.Restore(data) }

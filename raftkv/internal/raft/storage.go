@@ -3,6 +3,7 @@ package raft
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/raftkv/internal/wal"
 )
@@ -14,7 +15,8 @@ import (
 type State struct {
 	Term     int
 	VotedFor string
-	Log      []LogEntry // Log[i] has index i+1
+	Snapshot Snapshot   // Index 0 means none yet
+	Log      []LogEntry // the entries after the snapshot: Log[i] has index Snapshot.Index+i+1
 }
 
 // Storage saves a node's State as it changes. Each method must not return
@@ -24,11 +26,17 @@ type Storage interface {
 	// SaveEntries stores entries starting at log index from, replacing the
 	// entry already at from and dropping every entry after it.
 	SaveEntries(from int, entries []LogEntry) error
+	// SaveAll replaces everything saved with st. A node calls it after
+	// taking or receiving a snapshot, to drop the entries the snapshot
+	// covers.
+	SaveAll(st State) error
 }
 
 // FileStorage keeps the State in a write-ahead log file. Each change is
-// appended as a line: either a term and vote, or one log entry with its
-// index. Opening the file replays the lines in order to rebuild the State.
+// appended as a line: a term and vote, a snapshot, or one log entry with
+// its index. Opening the file replays the lines in order to rebuild the
+// State. SaveAll rewrites the file from scratch, which keeps it from
+// growing forever.
 type FileStorage struct {
 	log *wal.WAL
 }
@@ -36,6 +44,10 @@ type FileStorage struct {
 type termAndVote struct {
 	Term     int    `json:"term"`
 	VotedFor string `json:"votedFor"`
+}
+
+type snapshotRecord struct {
+	Snapshot Snapshot `json:"snapshot"`
 }
 
 type entryRecord struct {
@@ -51,20 +63,25 @@ func OpenFileStorage(path string) (*FileStorage, State, error) {
 		var r struct {
 			Term     int       `json:"term"`
 			VotedFor string    `json:"votedFor"`
+			Snapshot *Snapshot `json:"snapshot"`
 			Index    int       `json:"index"`
 			Entry    *LogEntry `json:"entry"`
 		}
 		if err := json.Unmarshal(rec, &r); err != nil {
 			return err
 		}
-		if r.Entry == nil { // a term and vote
+		switch {
+		case r.Snapshot != nil: // replaces the log up to its index
+			st.Snapshot, st.Log = *r.Snapshot, nil
+		case r.Entry != nil:
+			first, next := st.Snapshot.Index+1, st.Snapshot.Index+len(st.Log)+1
+			if r.Index < first || r.Index > next {
+				return fmt.Errorf("entry %d does not follow the log, which ends at %d", r.Index, next-1)
+			}
+			st.Log = append(st.Log[:r.Index-first], *r.Entry) // drops anything after it
+		default:
 			st.Term, st.VotedFor = r.Term, r.VotedFor
-			return nil
 		}
-		if r.Index < 1 || r.Index > len(st.Log)+1 {
-			return fmt.Errorf("entry %d does not follow a log of %d entries", r.Index, len(st.Log))
-		}
-		st.Log = append(st.Log[:r.Index-1], *r.Entry) // drops anything after it
 		return nil
 	})
 	if err != nil {
@@ -78,11 +95,23 @@ func (f *FileStorage) SaveTermAndVote(term int, votedFor string) error {
 }
 
 func (f *FileStorage) SaveEntries(from int, entries []LogEntry) error {
+	return f.log.Append(entryRecords(from, entries)...)
+}
+
+func (f *FileStorage) SaveAll(st State) error {
+	recs := []any{termAndVote{Term: st.Term, VotedFor: st.VotedFor}}
+	if st.Snapshot.Index > 0 {
+		recs = append(recs, snapshotRecord{st.Snapshot})
+	}
+	return f.log.Rewrite(slices.Concat(recs, entryRecords(st.Snapshot.Index+1, st.Log))...)
+}
+
+func entryRecords(from int, entries []LogEntry) []any {
 	recs := make([]any, len(entries))
 	for i, e := range entries {
 		recs[i] = entryRecord{Index: from + i, Entry: e}
 	}
-	return f.log.Append(recs...)
+	return recs
 }
 
 func (f *FileStorage) Close() error {

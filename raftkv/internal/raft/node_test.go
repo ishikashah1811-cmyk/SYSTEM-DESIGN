@@ -18,7 +18,7 @@ func newTestNode(saved State) (*Node, *memStorage, *recorder) {
 	rec := &recorder{}
 	cfg := testTiming
 	cfg.ID = "me"
-	return NewNode(cfg, nil, st, saved, rec.apply), st, rec
+	return mustNode(NewNode(cfg, nil, st, saved, rec)), st, rec
 }
 
 func entry(term int, command string) LogEntry {
@@ -100,7 +100,7 @@ func TestVoteSurvivesRestart(t *testing.T) {
 	if r := n.HandleRequestVote(RequestVoteArgs{Term: 5, CandidateID: "a"}); !r.VoteGranted {
 		t.Fatalf("first vote refused: %+v", r)
 	}
-	restarted := NewNode(n.cfg, nil, st, st.saved(), nil)
+	restarted := mustNode(NewNode(n.cfg, nil, st, st.saved(), &recorder{}))
 	if r := restarted.HandleRequestVote(RequestVoteArgs{Term: 5, CandidateID: "b"}); r.VoteGranted {
 		t.Fatal("voted twice in term 5 after a restart")
 	}
@@ -201,11 +201,15 @@ func (s *switchTransport) AppendEntries(_ context.Context, _ string, args Append
 	return AppendEntriesReply{Term: args.Term, Success: true}, nil
 }
 
+func (*switchTransport) InstallSnapshot(context.Context, string, InstallSnapshotArgs) (InstallSnapshotReply, error) {
+	return InstallSnapshotReply{}, errUnreachable
+}
+
 func TestReadIndexNeedsMajority(t *testing.T) {
 	tr := &switchTransport{}
 	cfg := testTiming
 	cfg.ID, cfg.Peers = "me", []string{"p1", "p2"}
-	n := NewNode(cfg, tr, &memStorage{}, State{}, nil)
+	n := mustNode(NewNode(cfg, tr, &memStorage{}, State{}, &recorder{}))
 	n.Start()
 	defer n.Stop()
 	n.mu.Lock()
@@ -234,5 +238,73 @@ func TestReadIndexNeedsMajority(t *testing.T) {
 	}
 	if s := n.Status(); s.Role != Leader {
 		t.Fatalf("it should still believe it leads: %+v", s)
+	}
+}
+
+// snapshotOf returns a snapshot of a recorder that applied commands.
+func snapshotOf(index, term int, commands ...string) Snapshot {
+	data, _ := json.Marshal(commands)
+	return Snapshot{Index: index, Term: term, Data: data}
+}
+
+func TestInstallSnapshotRules(t *testing.T) {
+	n, st, rec := newTestNode(State{Term: 2, Log: []LogEntry{
+		entry(1, `"a"`), entry(1, `"b"`), entry(2, `"c"`), entry(2, `"d"`),
+	}})
+	install := func(term int, snap Snapshot) InstallSnapshotReply {
+		return n.HandleInstallSnapshot(InstallSnapshotArgs{Term: term, LeaderID: "L", Snapshot: snap})
+	}
+
+	if r := install(1, snapshotOf(2, 1, `"a"`, `"b"`)); r.Success || r.Term != 2 {
+		t.Fatalf("from an older term: %+v", r)
+	}
+
+	// The log agrees with the snapshot at index 2, so entries 3 and 4 stay.
+	if r := install(2, snapshotOf(2, 1, `"a"`, `"b"`)); !r.Success {
+		t.Fatalf("snapshot up to 2: %+v", r)
+	}
+	if s := n.Status(); s.SnapshotIndex != 2 || s.LastIndex != 4 || s.CommitIndex != 2 {
+		t.Fatalf("after snapshot up to 2: %+v", s)
+	}
+	if got := rec.list(); !slices.Equal(got, []string{`"a"`, `"b"`}) {
+		t.Fatalf("state machine holds %v", got)
+	}
+	if saved := st.saved(); saved.Snapshot.Index != 2 || len(saved.Log) != 2 {
+		t.Fatalf("saved a snapshot up to %d and %d entries, want 2 and 2", saved.Snapshot.Index, len(saved.Log))
+	}
+
+	// An older snapshot than what is applied is ignored.
+	if r := install(2, snapshotOf(1, 1, `"a"`)); !r.Success || rec.restored() != 1 {
+		t.Fatalf("older snapshot: %+v, restored %d times", r, rec.restored())
+	}
+	// Bad data is refused and changes nothing.
+	if r := install(2, Snapshot{Index: 9, Term: 2, Data: json.RawMessage(`"not a list"`)}); r.Success {
+		t.Fatalf("bad snapshot accepted: %+v", r)
+	}
+	if s := n.Status(); s.SnapshotIndex != 2 || s.LastIndex != 4 {
+		t.Fatalf("bad snapshot changed the node: %+v", s)
+	}
+
+	// A snapshot past the end of the log replaces the whole log.
+	if r := install(3, snapshotOf(6, 3, `"a"`, `"b"`, `"x"`, `"y"`)); !r.Success {
+		t.Fatalf("snapshot up to 6: %+v", r)
+	}
+	if s := n.Status(); s.SnapshotIndex != 6 || s.LastIndex != 6 || s.CommitIndex != 6 || s.Term != 3 {
+		t.Fatalf("after snapshot up to 6: %+v", s)
+	}
+
+	// Entries the snapshot already covers are skipped; new ones are added.
+	r := n.HandleAppendEntries(AppendEntriesArgs{
+		Term: 3, LeaderID: "L", PrevLogIndex: 4, PrevLogTerm: 2, LeaderCommit: 7,
+		Entries: []LogEntry{entry(3, `"x"`), entry(3, `"y"`), entry(3, `"z"`)}, // indexes 5 to 7
+	})
+	if !r.Success {
+		t.Fatalf("entries overlapping the snapshot: %+v", r)
+	}
+	if s := n.Status(); s.LastIndex != 7 || s.CommitIndex != 7 {
+		t.Fatalf("after entries 5 to 7: %+v", s)
+	}
+	if got, want := rec.list(), []string{`"a"`, `"b"`, `"x"`, `"y"`, `"z"`}; !slices.Equal(got, want) {
+		t.Fatalf("state machine holds %v, want %v", got, want)
 	}
 }

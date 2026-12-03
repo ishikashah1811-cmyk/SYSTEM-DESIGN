@@ -35,10 +35,19 @@ func (m *memStorage) SaveTermAndVote(term int, votedFor string) error {
 func (m *memStorage) SaveEntries(from int, entries []LogEntry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if from < 1 || from > len(m.state.Log)+1 {
-		return fmt.Errorf("entry %d does not follow a log of %d entries", from, len(m.state.Log))
+	first := m.state.Snapshot.Index + 1
+	if from < first || from > first+len(m.state.Log) {
+		return fmt.Errorf("entry %d does not follow the log, which ends at %d", from, first+len(m.state.Log)-1)
 	}
-	m.state.Log = append(m.state.Log[:from-1], entries...)
+	m.state.Log = append(m.state.Log[:from-first], entries...)
+	return nil
+}
+
+func (m *memStorage) SaveAll(st State) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state = st
+	m.state.Log = slices.Clone(st.Log)
 	return nil
 }
 
@@ -51,17 +60,44 @@ func (m *memStorage) saved() State {
 }
 
 // recorder is a state machine for tests: it keeps every command applied to
-// it, in order. Each value Propose gets back is the command's position.
+// it, in order. Each value Propose gets back is the command's position. Its
+// snapshot is the whole list, so a restored recorder still knows every
+// command applied before the snapshot.
 type recorder struct {
-	mu      sync.Mutex
-	applied []string
+	mu       sync.Mutex
+	applied  []string
+	restores int // how many snapshots it was restored from
 }
 
-func (r *recorder) apply(command json.RawMessage) any {
+func (r *recorder) Apply(command json.RawMessage) any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.applied = append(r.applied, string(command))
 	return len(r.applied)
+}
+
+func (r *recorder) Snapshot() (json.RawMessage, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return json.Marshal(r.applied)
+}
+
+func (r *recorder) Restore(data json.RawMessage) error {
+	var applied []string
+	if err := json.Unmarshal(data, &applied); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.applied = applied
+	r.restores++
+	return nil
+}
+
+func (r *recorder) restored() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.restores
 }
 
 func (r *recorder) list() []string {
@@ -143,20 +179,39 @@ func (e endpoint) AppendEntries(ctx context.Context, peer string, args AppendEnt
 	return node.HandleAppendEntries(args), nil
 }
 
+func (e endpoint) InstallSnapshot(ctx context.Context, peer string, args InstallSnapshotArgs) (InstallSnapshotReply, error) {
+	if err := ctx.Err(); err != nil {
+		return InstallSnapshotReply{}, err
+	}
+	node, err := e.net.target(e.from, peer)
+	if err != nil {
+		return InstallSnapshotReply{}, err
+	}
+	return node.HandleInstallSnapshot(args), nil
+}
+
 // cluster is a set of nodes on one in-memory network.
 type cluster struct {
-	ids     []string
-	net     *network
-	storage map[string]*memStorage
-	apps    map[string]*recorder // each node's state machine, new at every restart
+	ids               []string
+	snapshotThreshold int
+	net               *network
+	storage           map[string]*memStorage
+	apps              map[string]*recorder // each node's state machine, new at every restart
 }
 
 func newCluster(t *testing.T, ids ...string) *cluster {
+	return newSnapshottingCluster(t, 0, ids...)
+}
+
+// newSnapshottingCluster returns a cluster whose nodes take a snapshot
+// every threshold entries.
+func newSnapshottingCluster(t *testing.T, threshold int, ids ...string) *cluster {
 	c := &cluster{
-		ids:     ids,
-		net:     &network{nodes: map[string]*Node{}, cut: map[[2]string]bool{}},
-		storage: map[string]*memStorage{},
-		apps:    map[string]*recorder{},
+		ids:               ids,
+		snapshotThreshold: threshold,
+		net:               &network{nodes: map[string]*Node{}, cut: map[[2]string]bool{}},
+		storage:           map[string]*memStorage{},
+		apps:              map[string]*recorder{},
 	}
 	for _, id := range ids {
 		c.storage[id] = &memStorage{}
@@ -169,13 +224,21 @@ func newCluster(t *testing.T, ids ...string) *cluster {
 func (c *cluster) newNode(id string) *Node {
 	cfg := testTiming
 	cfg.ID = id
+	cfg.SnapshotThreshold = c.snapshotThreshold
 	for _, other := range c.ids {
 		if other != id {
 			cfg.Peers = append(cfg.Peers, other)
 		}
 	}
 	c.apps[id] = &recorder{} // memory is lost in a crash; only storage stays
-	return NewNode(cfg, endpoint{c.net, id}, c.storage[id], c.storage[id].saved(), c.apps[id].apply)
+	return mustNode(NewNode(cfg, endpoint{c.net, id}, c.storage[id], c.storage[id].saved(), c.apps[id]))
+}
+
+func mustNode(n *Node, err error) *Node {
+	if err != nil {
+		panic(err)
+	}
+	return n
 }
 
 func (c *cluster) node(id string) *Node {
@@ -598,4 +661,83 @@ func TestCutOffLeaderRefusesReads(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("waiting read on the old leader never finished")
 	}
+}
+
+// commands returns n commands named after prefix, such as "a1", "a2".
+func commands(prefix string, n int) []string {
+	var cmds []string
+	for i := 1; i <= n; i++ {
+		cmds = append(cmds, fmt.Sprintf(`"%s%d"`, prefix, i))
+	}
+	return cmds
+}
+
+func TestSnapshotsTrimTheLog(t *testing.T) {
+	c := newSnapshottingCluster(t, 5, "n1", "n2", "n3")
+	c.start()
+	want := commands("x", 20)
+	for _, cmd := range want {
+		c.propose(t, c.ids, cmd)
+	}
+	c.waitApplied(t, want, c.ids...)
+	for _, id := range c.ids {
+		saved := c.storage[id].saved()
+		if saved.Snapshot.Index == 0 || len(saved.Log) >= 5 {
+			t.Errorf("%s saved a snapshot up to %d and %d entries; want a snapshot and fewer than 5 entries",
+				id, saved.Snapshot.Index, len(saved.Log))
+		}
+	}
+}
+
+func TestFollowerCatchesUpFromSnapshot(t *testing.T) {
+	c := newSnapshottingCluster(t, 5, "n1", "n2", "n3")
+	c.start()
+	c.propose(t, c.ids, `"before"`)
+	leader := waitForLeader(t, c.nodes(c.ids...)...)
+	behind := except(c.ids, leader.ID)[0]
+	c.waitApplied(t, []string{`"before"`}, behind)
+	c.crash(behind)
+
+	// While it is down, the others take snapshots and drop the entries it
+	// is missing, so it can only catch up from a snapshot.
+	up := except(c.ids, behind)
+	want := append([]string{`"before"`}, commands("x", 20)...)
+	for _, cmd := range want[1:] {
+		c.propose(t, up, cmd)
+	}
+	c.waitApplied(t, want, up...)
+	if s := c.node(leader.ID).Status(); s.SnapshotIndex <= 2 {
+		t.Fatalf("leader did not drop old entries: %+v", s)
+	}
+
+	c.restart(behind)
+	c.waitApplied(t, want, c.ids...)
+	if c.apps[behind].restored() == 0 {
+		t.Fatalf("%s caught up without installing a snapshot", behind)
+	}
+	c.propose(t, c.ids, `"after"`) // and it keeps up from there
+	c.waitApplied(t, append(want, `"after"`), c.ids...)
+}
+
+func TestRestartFromSnapshot(t *testing.T) {
+	c := newSnapshottingCluster(t, 5, "n1", "n2", "n3")
+	c.start()
+	want := commands("x", 12)
+	for _, cmd := range want {
+		c.propose(t, c.ids, cmd)
+	}
+	c.waitApplied(t, want, c.ids...)
+
+	for _, id := range c.ids {
+		c.crash(id)
+	}
+	for _, id := range c.ids {
+		c.restart(id) // restores its snapshot, then applies the entries after it
+		if c.apps[id].restored() != 1 {
+			t.Fatalf("%s did not start from its snapshot", id)
+		}
+	}
+	c.waitApplied(t, want, c.ids...)
+	c.propose(t, c.ids, `"y"`)
+	c.waitApplied(t, append(want, `"y"`), c.ids...)
 }

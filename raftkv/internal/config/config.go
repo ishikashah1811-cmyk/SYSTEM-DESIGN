@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,6 +22,11 @@ type Config struct {
 	HeartbeatInterval  time.Duration
 	ElectionTimeoutMin time.Duration
 	ElectionTimeoutMax time.Duration
+
+	// SnapshotThreshold is how many log entries a node applies after its
+	// last snapshot before it takes a new one and trims its log. 0 means
+	// never.
+	SnapshotThreshold int
 }
 
 // Peer is another node in the cluster: its NODE_ID and the base URL it
@@ -73,6 +79,10 @@ func Load() (Config, error) {
 	}
 	if cfg.ElectionTimeoutMax, err = envDuration("ELECTION_TIMEOUT_MAX", 300*time.Millisecond); err != nil {
 		return Config{}, err
+	}
+	threshold := env("SNAPSHOT_THRESHOLD", "1000")
+	if cfg.SnapshotThreshold, err = strconv.Atoi(threshold); err != nil || cfg.SnapshotThreshold < 0 {
+		return Config{}, fmt.Errorf("config: SNAPSHOT_THRESHOLD=%q is not a whole number of entries, such as 1000 (0 turns snapshots off)", threshold)
 	}
 	if cfg.ElectionTimeoutMin >= cfg.ElectionTimeoutMax {
 		return Config{}, fmt.Errorf("config: ELECTION_TIMEOUT_MIN (%s) must be less than ELECTION_TIMEOUT_MAX (%s)",

@@ -16,12 +16,18 @@
 // Up-to-date reads (section 8): before a read, the leader confirms with a
 // majority that it is still the leader (ReadIndex), so it never answers
 // from stale data after a newer leader has taken over.
+//
+// Snapshots (section 7): every SnapshotThreshold applied entries, a node
+// saves a snapshot of its state machine and drops the log entries it
+// covers, so the log does not grow forever. A follower that needs entries
+// the leader has dropped gets the leader's snapshot instead.
 package raft
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"math/rand/v2"
 	"slices"
@@ -37,13 +43,26 @@ type Config struct {
 	HeartbeatInterval  time.Duration
 	ElectionTimeoutMin time.Duration // each election timeout is random in [Min, Max)
 	ElectionTimeoutMax time.Duration
+
+	// SnapshotThreshold is how many entries a node applies after its last
+	// snapshot before it takes a new one. 0 means never.
+	SnapshotThreshold int
 }
 
-// ApplyFunc applies one committed command to the state machine and returns
-// its result, which Propose hands back to the caller. A node calls it for
-// every committed entry, one at a time and in log order, while holding its
-// lock, so it must be quick and must not call back into the Node.
-type ApplyFunc func(command json.RawMessage) any
+// StateMachine is what the cluster replicates: every node applies the same
+// committed commands to its own copy, in the same order. A Node calls these
+// methods while holding its lock, so they must be quick and must not call
+// back into the Node.
+type StateMachine interface {
+	// Apply applies one committed command and returns its result, which
+	// Propose hands back to the caller.
+	Apply(command json.RawMessage) any
+	// Snapshot returns the whole state, as JSON.
+	Snapshot() (json.RawMessage, error)
+	// Restore replaces the whole state with a snapshot. If it fails, the
+	// state must be left as it was.
+	Restore(snapshot json.RawMessage) error
+}
 
 // NotLeaderError is returned by Propose on a node that is not the leader.
 type NotLeaderError struct {
@@ -72,19 +91,24 @@ const (
 	maxBytesPerMessage   = 1 << 20 // a message always carries at least one entry
 )
 
+// snapshotTimeout is how long the leader waits for a follower to receive
+// and install a snapshot, which can be large.
+const snapshotTimeout = 30 * time.Second
+
 // Node is one member of a Raft cluster. Its methods are safe for concurrent use.
 type Node struct {
 	mu        sync.Mutex
 	cfg       Config
 	transport Transport
 	storage   Storage
-	apply     ApplyFunc
+	sm        StateMachine
 
 	// Persistent state on all servers (Raft paper, Figure 2). It is saved
 	// to storage before the node acts on it.
 	currentTerm int
 	votedFor    string
-	log         []LogEntry // log[i] has index i+1
+	snapshot    Snapshot   // stands in for every entry up to snapshot.Index
+	log         []LogEntry // the entries after it: log[i] has index snapshot.Index+i+1
 
 	// Volatile state on all servers.
 	role             Role
@@ -98,6 +122,10 @@ type Node struct {
 	nextIndex  map[string]int  // per peer: index of the next entry to send it
 	matchIndex map[string]int  // per peer: highest index known to be stored there
 	waiters    map[int]*waiter // per log index: a Propose call waiting for it
+
+	// Per peer: no new snapshot is sent to it before this time, because one
+	// is on its way or the last one failed.
+	snapshotBusy map[string]time.Time
 
 	// Every round of AppendEntries the leader sends gets a number. A peer
 	// that answers a message from round r in the leader's term still
@@ -127,25 +155,34 @@ type proposeResult struct {
 }
 
 // NewNode returns a follower that resumes from saved, the State last stored
-// in s. apply is called for each committed command. Call Start to make the
-// node take part in the cluster.
+// in s, and replicates sm. Call Start to make the node take part in the
+// cluster.
 //
-// The state machine starts empty: entries are applied again as the node
-// learns they are committed, which rebuilds it after a restart.
-func NewNode(cfg Config, t Transport, s Storage, saved State, apply ApplyFunc) *Node {
+// sm starts from the saved snapshot, if there is one. The entries after it
+// are applied again as the node learns they are committed, which rebuilds
+// sm after a restart.
+func NewNode(cfg Config, t Transport, s Storage, saved State, sm StateMachine) (*Node, error) {
+	if saved.Snapshot.Index > 0 {
+		if err := sm.Restore(saved.Snapshot.Data); err != nil {
+			return nil, fmt.Errorf("raft: restoring the saved snapshot: %w", err)
+		}
+	}
 	return &Node{
 		cfg:         cfg,
 		transport:   t,
 		storage:     s,
-		apply:       apply,
+		sm:          sm,
 		currentTerm: saved.Term,
 		votedFor:    saved.VotedFor,
+		snapshot:    saved.Snapshot,
 		log:         slices.Clone(saved.Log),
+		commitIndex: saved.Snapshot.Index, // a snapshot only ever holds committed entries
+		lastApplied: saved.Snapshot.Index,
 		role:        Follower,
 		waiters:     make(map[int]*waiter),
 		changed:     make(chan struct{}),
 		stop:        make(chan struct{}),
-	}
+	}, nil
 }
 
 // Start begins the election timer. Call Stop to end it.
@@ -178,12 +215,13 @@ func (n *Node) Stop() {
 
 // Status is a snapshot of what a node believes about the cluster.
 type Status struct {
-	ID          string `json:"id"`
-	Role        Role   `json:"role"`
-	Term        int    `json:"term"`
-	Leader      string `json:"leader"` // empty while unknown
-	LastIndex   int    `json:"lastIndex"`
-	CommitIndex int    `json:"commitIndex"`
+	ID            string `json:"id"`
+	Role          Role   `json:"role"`
+	Term          int    `json:"term"`
+	Leader        string `json:"leader"` // empty while unknown
+	LastIndex     int    `json:"lastIndex"`
+	CommitIndex   int    `json:"commitIndex"`
+	SnapshotIndex int    `json:"snapshotIndex"` // entries up to here are in the snapshot, not the log
 }
 
 func (n *Node) Status() Status {
@@ -191,13 +229,14 @@ func (n *Node) Status() Status {
 	defer n.mu.Unlock()
 	return Status{
 		ID: n.cfg.ID, Role: n.role, Term: n.currentTerm, Leader: n.leaderID,
-		LastIndex: len(n.log), CommitIndex: n.commitIndex,
+		LastIndex: n.lastIndex(), CommitIndex: n.commitIndex, SnapshotIndex: n.snapshot.Index,
 	}
 }
 
 // Propose adds command to the replicated log and waits until it is
-// committed and applied, then returns what ApplyFunc returned for it. Only
-// the leader accepts commands; any other node returns a *NotLeaderError.
+// committed and applied, then returns what StateMachine.Apply returned for
+// it. Only the leader accepts commands; any other node returns a
+// *NotLeaderError.
 //
 // If ctx ends first, or the node loses leadership, Propose returns an
 // error, but the command may still be committed later.
@@ -404,8 +443,9 @@ func (n *Node) becomeLeader(votes int) {
 	n.nextIndex = make(map[string]int)
 	n.matchIndex = make(map[string]int)
 	n.ackedRound = make(map[string]int)
+	n.snapshotBusy = make(map[string]time.Time)
 	for _, peer := range n.cfg.Peers {
-		n.nextIndex[peer] = len(n.log) + 1 // assume the peer is up to date until it says no
+		n.nextIndex[peer] = n.lastIndex() + 1 // assume the peer is up to date until it says no
 		n.matchIndex[peer] = 0
 	}
 	n.logf("became leader with %d of %d votes", votes, len(n.cfg.Peers)+1)
@@ -422,8 +462,8 @@ func (n *Node) becomeLeader(votes int) {
 // and saves it. It returns the entry's index. Caller holds n.mu.
 func (n *Node) appendLocal(command json.RawMessage) int {
 	n.log = append(n.log, LogEntry{Term: n.currentTerm, Command: command})
-	index := len(n.log)
-	n.saveEntries(index, n.log[index-1:])
+	index := n.lastIndex()
+	n.saveEntries(index, n.log[len(n.log)-1:])
 	return index
 }
 
@@ -443,21 +483,37 @@ func (n *Node) sendAppendEntries() {
 // already have. Caller holds n.mu.
 func (n *Node) sendTo(peer string) {
 	next := n.nextIndex[peer]
-	missing := n.log[next-1:]
-	count, size := 0, 0
-	for count < len(missing) && count < maxEntriesPerMessage {
-		size += len(missing[count].Command)
-		if count > 0 && size > maxBytesPerMessage {
-			break
+	var entries []LogEntry
+	if next <= n.snapshot.Index {
+		// The entries this peer needs were dropped when the last snapshot
+		// was taken, so send it the snapshot instead.
+		if time.Now().After(n.snapshotBusy[peer]) {
+			n.sendSnapshot(peer)
+			return
 		}
-		count++
+		// One is already on its way, which can take a while, or the last
+		// one failed a moment ago. Meanwhile, an empty AppendEntries keeps
+		// the peer from starting an election. It will not match the peer's
+		// log yet, and that answer is ignored.
+		next = n.snapshot.Index + 1
+	} else {
+		missing := n.log[next-n.snapshot.Index-1:]
+		count, size := 0, 0
+		for count < len(missing) && count < maxEntriesPerMessage {
+			size += len(missing[count].Command)
+			if count > 0 && size > maxBytesPerMessage {
+				break
+			}
+			count++
+		}
+		entries = slices.Clone(missing[:count]) // a copy: it is sent after n.mu is released
 	}
 	args := AppendEntriesArgs{
 		Term:         n.currentTerm,
 		LeaderID:     n.cfg.ID,
 		PrevLogIndex: next - 1,
 		PrevLogTerm:  n.termAt(next - 1),
-		Entries:      slices.Clone(missing[:count]), // a copy: it is sent after n.mu is released
+		Entries:      entries,
 		LeaderCommit: n.commitIndex,
 	}
 	term, round := n.currentTerm, n.round
@@ -478,14 +534,65 @@ func (n *Node) sendTo(peer string) {
 		if n.role != Leader || n.currentTerm != term {
 			return
 		}
-		// Any answer in this term, even a refusal because the logs differ,
-		// shows the peer still accepted this node as leader.
-		if round > n.ackedRound[peer] {
-			n.ackedRound[peer] = round
-			n.notify()
-		}
+		n.ack(peer, round)
 		n.handleAppendReply(peer, args, reply)
 	}()
+}
+
+// sendSnapshot sends peer this node's latest snapshot. Caller holds n.mu.
+func (n *Node) sendSnapshot(peer string) {
+	n.snapshotBusy[peer] = time.Now().Add(snapshotTimeout)
+	// The snapshot's data is never changed, only replaced, so it can be
+	// sent after n.mu is released without a copy.
+	args := InstallSnapshotArgs{Term: n.currentTerm, LeaderID: n.cfg.ID, Snapshot: n.snapshot}
+	term, round := n.currentTerm, n.round
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), snapshotTimeout)
+		defer cancel()
+		reply, err := n.transport.InstallSnapshot(ctx, peer, args)
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.stopped || n.role != Leader || n.currentTerm != term {
+			return
+		}
+		// A peer that is down would otherwise be sent the whole snapshot
+		// again at every heartbeat. Try again after an election timeout.
+		retryLater := time.Now().Add(n.cfg.ElectionTimeoutMax)
+		if err != nil {
+			n.snapshotBusy[peer] = retryLater
+			return
+		}
+		if n.seeTerm(reply.Term) {
+			return
+		}
+		n.ack(peer, round)
+		if !reply.Success {
+			n.snapshotBusy[peer] = retryLater
+			return
+		}
+		delete(n.snapshotBusy, peer)
+		n.logf("%s installed a snapshot up to index %d", peer, args.Snapshot.Index)
+		if index := args.Snapshot.Index; index > n.matchIndex[peer] {
+			n.matchIndex[peer] = index
+			n.advanceCommit()
+		}
+		n.nextIndex[peer] = n.matchIndex[peer] + 1
+		if n.nextIndex[peer] <= n.lastIndex() {
+			n.sendTo(peer) // the entries after the snapshot
+		}
+	}()
+}
+
+// ack records that peer answered a message from round in the current term.
+// Any answer, even a refusal because the logs differ, shows the peer still
+// accepted this node as leader. Caller holds n.mu.
+func (n *Node) ack(peer string, round int) {
+	if round > n.ackedRound[peer] {
+		n.ackedRound[peer] = round
+		n.notify()
+	}
 }
 
 // handleAppendReply updates what the leader knows about peer from its
@@ -498,7 +605,7 @@ func (n *Node) handleAppendReply(peer string, args AppendEntriesArgs, reply Appe
 			n.advanceCommit()
 		}
 		n.nextIndex[peer] = n.matchIndex[peer] + 1
-		if n.nextIndex[peer] <= len(n.log) {
+		if n.nextIndex[peer] <= n.lastIndex() {
 			n.sendTo(peer) // more to send: do not wait for the next heartbeat
 		}
 		return
@@ -519,7 +626,7 @@ func (n *Node) handleAppendReply(peer string, args AppendEntriesArgs, reply Appe
 func (n *Node) advanceCommit() {
 	// Entries from older terms are never committed by counting replicas
 	// (section 5.4.2, Figure 8); they commit along with a newer entry.
-	for index := len(n.log); index > n.commitIndex && n.log[index-1].Term == n.currentTerm; index-- {
+	for index := n.lastIndex(); index > n.commitIndex && n.termAt(index) == n.currentTerm; index-- {
 		count := 1 // the leader itself
 		for _, peer := range n.cfg.Peers {
 			if n.matchIndex[peer] >= index {
@@ -536,14 +643,15 @@ func (n *Node) advanceCommit() {
 }
 
 // applyCommitted applies every committed entry not yet applied, in order,
-// and answers the Propose calls waiting for them. Caller holds n.mu.
+// and answers the Propose calls waiting for them. Then it takes a snapshot
+// if enough entries have been applied since the last one. Caller holds n.mu.
 func (n *Node) applyCommitted() {
 	for n.lastApplied < n.commitIndex {
 		n.lastApplied++
-		entry := n.log[n.lastApplied-1]
+		entry := n.log[n.lastApplied-n.snapshot.Index-1]
 		var value any
-		if !isNoop(entry.Command) && n.apply != nil {
-			value = n.apply(entry.Command)
+		if !isNoop(entry.Command) {
+			value = n.sm.Apply(entry.Command)
 		}
 		if w, ok := n.waiters[n.lastApplied]; ok {
 			delete(n.waiters, n.lastApplied)
@@ -554,6 +662,26 @@ func (n *Node) applyCommitted() {
 			}
 		}
 	}
+	if t := n.cfg.SnapshotThreshold; t > 0 && n.lastApplied-n.snapshot.Index >= t {
+		n.takeSnapshot()
+	}
+}
+
+// takeSnapshot saves the state machine as it is now, after applying every
+// entry up to lastApplied, and drops those entries from the log. Caller
+// holds n.mu.
+func (n *Node) takeSnapshot() {
+	data, err := n.sm.Snapshot()
+	if err != nil {
+		n.logf("cannot take a snapshot: %v", err)
+		return
+	}
+	index := n.lastApplied
+	snap := Snapshot{Index: index, Term: n.termAt(index), Data: data}
+	n.log = slices.Clone(n.log[index-n.snapshot.Index:]) // a new array, so the old one can be freed
+	n.snapshot = snap
+	n.saveAll()
+	n.logf("took a snapshot up to index %d", index)
 }
 
 // failWaiters answers every waiting Propose call with err. Caller holds n.mu.
@@ -598,47 +726,45 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	if args.Term < n.currentTerm {
 		return AppendEntriesReply{Term: n.currentTerm} // a leader from an older term
 	}
-	// The sender leads this term. A candidate that lost to it gives up.
-	n.role = Follower
-	if n.leaderID != args.LeaderID {
-		n.leaderID = args.LeaderID
-		n.logf("following %s", args.LeaderID)
-	}
-	n.resetElectionTimer()
+	n.followLeader(args.LeaderID)
 
 	// The log must already hold the entry just before the new ones. If it
 	// does not, say where to retry from.
 	if args.PrevLogIndex < 0 {
 		return AppendEntriesReply{Term: n.currentTerm}
 	}
-	if args.PrevLogIndex > len(n.log) {
-		return AppendEntriesReply{Term: n.currentTerm, ConflictIndex: len(n.log) + 1} // log too short
+	if args.PrevLogIndex > n.lastIndex() {
+		return AppendEntriesReply{Term: n.currentTerm, ConflictIndex: n.lastIndex() + 1} // log too short
 	}
-	if args.PrevLogIndex > 0 {
-		if term := n.log[args.PrevLogIndex-1].Term; term != args.PrevLogTerm {
-			// Skip back over every entry of the wrong term at once.
-			first := args.PrevLogIndex
-			for first > 1 && n.log[first-2].Term == term {
-				first--
-			}
-			return AppendEntriesReply{Term: n.currentTerm, ConflictIndex: first}
+	prev, entries := args.PrevLogIndex, args.Entries
+	if prev < n.snapshot.Index {
+		// Everything in the snapshot is committed, so it matches the
+		// leader's log: skip the entries it already covers.
+		skip := min(n.snapshot.Index-prev, len(entries))
+		prev, entries = n.snapshot.Index, entries[skip:]
+	} else if term := n.termAt(prev); term != args.PrevLogTerm {
+		// Skip back over every entry of the wrong term at once.
+		first := prev
+		for first > n.snapshot.Index+1 && n.termAt(first-1) == term {
+			first--
 		}
+		return AppendEntriesReply{Term: n.currentTerm, ConflictIndex: first}
 	}
 
 	// Skip the entries the log already has. At the first one that differs,
 	// drop it and everything after it, then append the leader's entries.
 	// Entries that match are never dropped: this message may be older than
 	// one already handled.
-	for i, entry := range args.Entries {
-		index := args.PrevLogIndex + 1 + i
-		if index <= len(n.log) && n.log[index-1].Term == entry.Term {
+	for i, entry := range entries {
+		index := prev + 1 + i
+		if index <= n.lastIndex() && n.termAt(index) == entry.Term {
 			continue
 		}
-		if index <= len(n.log) {
-			n.logf("dropping entries %d to %d, they conflict with the leader", index, len(n.log))
+		if index <= n.lastIndex() {
+			n.logf("dropping entries %d to %d, they conflict with the leader", index, n.lastIndex())
 		}
-		n.log = append(n.log[:index-1], args.Entries[i:]...)
-		n.saveEntries(index, args.Entries[i:])
+		n.log = append(n.log[:index-n.snapshot.Index-1], entries[i:]...)
+		n.saveEntries(index, entries[i:])
 		break
 	}
 
@@ -649,6 +775,55 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		n.applyCommitted()
 	}
 	return AppendEntriesReply{Term: n.currentTerm, Success: true}
+}
+
+// HandleInstallSnapshot answers a leader that sends its snapshot because
+// this node needs entries the leader no longer has (Raft paper, Figure 13).
+func (n *Node) HandleInstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.seeTerm(args.Term)
+	if args.Term < n.currentTerm {
+		return InstallSnapshotReply{Term: n.currentTerm} // a leader from an older term
+	}
+	n.followLeader(args.LeaderID)
+
+	snap := args.Snapshot
+	if snap.Index <= n.lastApplied {
+		// Everything it covers is already applied here. Installing it would
+		// take the state machine back in time.
+		return InstallSnapshotReply{Term: n.currentTerm, Success: true}
+	}
+	if err := n.sm.Restore(snap.Data); err != nil {
+		n.logf("cannot install the snapshot from %s: %v", args.LeaderID, err)
+		return InstallSnapshotReply{Term: n.currentTerm}
+	}
+	// Keep the entries after the snapshot if the log agrees with it there;
+	// otherwise the whole log is out of date.
+	if snap.Index <= n.lastIndex() && n.termAt(snap.Index) == snap.Term {
+		n.log = slices.Clone(n.log[snap.Index-n.snapshot.Index:])
+	} else {
+		n.log = nil
+	}
+	n.snapshot = snap
+	n.commitIndex = max(n.commitIndex, snap.Index)
+	n.lastApplied = snap.Index
+	n.saveAll()
+	n.logf("installed a snapshot from %s up to index %d", args.LeaderID, snap.Index)
+	n.applyCommitted()
+	return InstallSnapshotReply{Term: n.currentTerm, Success: true}
+}
+
+// followLeader records that leader leads the current term: it tells this
+// node so by sending AppendEntries or InstallSnapshot. A candidate that
+// lost to it gives up. Caller holds n.mu.
+func (n *Node) followLeader(leader string) {
+	n.role = Follower
+	if n.leaderID != leader {
+		n.leaderID = leader
+		n.logf("following %s", leader)
+	}
+	n.resetElectionTimer()
 }
 
 // seeTerm applies the rule for all servers: on seeing a newer term, adopt
@@ -673,10 +848,10 @@ func (n *Node) seeTerm(term int) bool {
 	return true
 }
 
-// persist saves currentTerm and votedFor, and saveEntries saves log
-// entries. A node must never act on state it could forget in a crash, so if
-// saving fails they stop the program; on restart the node resumes from the
-// last state that was saved. Caller holds n.mu.
+// persist saves currentTerm and votedFor, saveEntries saves log entries,
+// and saveAll saves everything. A node must never act on state it could
+// forget in a crash, so if saving fails they stop the program; on restart
+// the node resumes from the last state that was saved. Caller holds n.mu.
 func (n *Node) persist() {
 	if err := n.storage.SaveTermAndVote(n.currentTerm, n.votedFor); err != nil {
 		log.Fatalf("%s: cannot save term and vote: %v", n.cfg.ID, err)
@@ -686,6 +861,13 @@ func (n *Node) persist() {
 func (n *Node) saveEntries(from int, entries []LogEntry) {
 	if err := n.storage.SaveEntries(from, entries); err != nil {
 		log.Fatalf("%s: cannot save log entries: %v", n.cfg.ID, err)
+	}
+}
+
+func (n *Node) saveAll() {
+	st := State{Term: n.currentTerm, VotedFor: n.votedFor, Snapshot: n.snapshot, Log: n.log}
+	if err := n.storage.SaveAll(st); err != nil {
+		log.Fatalf("%s: cannot save snapshot and log: %v", n.cfg.ID, err)
 	}
 }
 
@@ -704,18 +886,27 @@ func (n *Node) majority() int {
 	return (len(n.cfg.Peers)+1)/2 + 1
 }
 
-// lastLog returns the index and term of the last log entry, or 0, 0 for an
-// empty log. Log indexes start at 1.
-func (n *Node) lastLog() (index, term int) {
-	return len(n.log), n.termAt(len(n.log))
+// Log indexes start at 1 and keep counting up after a snapshot: the entry
+// at index i is n.log[i-n.snapshot.Index-1].
+
+// lastIndex returns the index of the last entry, in the log or, if the log
+// is empty, in the snapshot. It is 0 when there are neither.
+func (n *Node) lastIndex() int {
+	return n.snapshot.Index + len(n.log)
 }
 
-// termAt returns the term of the entry at index, or 0 for index 0.
+// lastLog returns the index and term of the last entry.
+func (n *Node) lastLog() (index, term int) {
+	return n.lastIndex(), n.termAt(n.lastIndex())
+}
+
+// termAt returns the term of the entry at index, which must not be before
+// the snapshot's last entry. It is 0 for index 0.
 func (n *Node) termAt(index int) int {
-	if index == 0 {
-		return 0
+	if index == n.snapshot.Index {
+		return n.snapshot.Term
 	}
-	return n.log[index-1].Term
+	return n.log[index-n.snapshot.Index-1].Term
 }
 
 // logf logs an event with the node's ID and current term. Caller holds n.mu.

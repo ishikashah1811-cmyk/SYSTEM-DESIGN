@@ -18,10 +18,11 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// The Raft node keeps its term, vote and log in raft.log, answers
-	// RequestVote and AppendEntries under /raft/, and sends its own over
-	// HTTP. A reply slower than an election timeout is too late to be
-	// useful, so that is the RPC timeout.
+	// The Raft node keeps its term, vote, latest snapshot and log in
+	// raft.log, answers RequestVote, AppendEntries and InstallSnapshot under
+	// /raft/, and sends its own over HTTP. A vote or heartbeat slower than
+	// an election timeout is too late to be useful, so that is their
+	// timeout.
 	raftStorage, saved, err := raft.OpenFileStorage(filepath.Join(cfg.DataDir, "raft.log"))
 	if err != nil {
 		log.Fatal(err)
@@ -39,16 +40,21 @@ func main() {
 	// Every node keeps its own copy of the store in memory. Writes go to the
 	// leader (a follower passes them on), which replicates them through the
 	// Raft log; each node applies a write to its copy once it is committed.
-	// The store is not saved to disk: after a restart it is rebuilt from the
-	// log.
+	// Every SNAPSHOT_THRESHOLD writes, the node saves a snapshot of the
+	// store and drops the log entries before it. After a restart the store
+	// is rebuilt from the snapshot and the entries after it.
 	kv := store.New()
-	node := raft.NewNode(raft.Config{
+	node, err := raft.NewNode(raft.Config{
 		ID:                 cfg.NodeID,
 		Peers:              raftPeers,
 		HeartbeatInterval:  cfg.HeartbeatInterval,
 		ElectionTimeoutMin: cfg.ElectionTimeoutMin,
 		ElectionTimeoutMax: cfg.ElectionTimeoutMax,
-	}, raft.NewHTTPTransport(cfg.ElectionTimeoutMin), raftStorage, saved, server.ApplyTo(kv))
+		SnapshotThreshold:  cfg.SnapshotThreshold,
+	}, raft.NewHTTPTransport(cfg.ElectionTimeoutMin), raftStorage, saved, server.StateMachine(kv))
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/kv/", server.New(server.Replicated(kv, node), peerURLs))

@@ -44,3 +44,34 @@ func TestApplyRejectsUnknownOp(t *testing.T) {
 		t.Fatal("unknown op must not change the store")
 	}
 }
+
+func TestSnapshotAndRestore(t *testing.T) {
+	s := New()
+	mustApply(t, s, Command{Op: OpPut, Key: "a", Value: "1"})
+	mustApply(t, s, Command{Op: OpPut, Key: "b", Value: "2"})
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, s, Command{Op: OpPut, Key: "c", Value: "3"}) // after the snapshot
+
+	other := New()
+	mustApply(t, other, Command{Op: OpPut, Key: "old", Value: "x"})
+	if err := other.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := other.Get("b"); !ok || v != "2" {
+		t.Fatalf("restored b = %q, %v", v, ok)
+	}
+	for _, key := range []string{"c", "old"} {
+		if _, ok := other.Get(key); ok {
+			t.Fatalf("%s should not be in the restored store", key)
+		}
+	}
+	if err := other.Restore([]byte("not json")); err == nil {
+		t.Fatal("restored from bad data")
+	}
+	if v, ok := other.Get("a"); !ok || v != "1" {
+		t.Fatal("a failed restore changed the store")
+	}
+}
