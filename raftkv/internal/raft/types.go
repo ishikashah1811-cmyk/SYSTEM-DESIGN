@@ -1,6 +1,9 @@
 package raft
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 type Role int
 
@@ -9,6 +12,23 @@ const (
 	Candidate
 	Leader
 )
+
+func (r Role) String() string {
+	switch r {
+	case Follower:
+		return "follower"
+	case Candidate:
+		return "candidate"
+	case Leader:
+		return "leader"
+	}
+	return fmt.Sprintf("Role(%d)", int(r))
+}
+
+// MarshalText makes a Role appear as "follower", "candidate" or "leader" in JSON.
+func (r Role) MarshalText() ([]byte, error) {
+	return []byte(r.String()), nil
+}
 
 // LogEntry is one slot in the replicated log. Raft never looks inside
 // Command: it is whatever the state machine (internal/store) asked to

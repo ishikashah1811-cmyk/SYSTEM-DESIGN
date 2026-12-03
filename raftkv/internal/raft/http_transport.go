@@ -94,6 +94,14 @@ func NewHandler(r Receiver) http.Handler {
 	return mux
 }
 
+// StatusHandler serves n's Status as JSON. Mount it at GET /raft/status.
+func StatusHandler(n *Node) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(n.Status())
+	})
+}
+
 func serve[A, R any](handle func(A) R) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var args A

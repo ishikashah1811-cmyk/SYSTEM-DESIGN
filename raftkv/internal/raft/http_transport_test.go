@@ -129,36 +129,71 @@ func TestHandlerRejectsBadRequests(t *testing.T) {
 }
 
 // TestThreeNodesOverHTTP runs three real nodes, each behind its own HTTP
-// server, and has every node send both RPCs to every other node.
-// Run with -v to see the messages.
+// server, and lets them elect a leader over HTTP. Then it shuts the leader
+// down and waits for the other two to elect a new one. Run with -v to watch.
 func TestThreeNodesOverHTTP(t *testing.T) {
 	ids := []string{"node1", "node2", "node3"}
 	nodes := map[string]*Node{}
-	urls := map[string]string{}
+	servers := map[string]*httptest.Server{}
 	for _, id := range ids {
-		nodes[id] = NewNode(Config{ID: id}, NewHTTPTransport(time.Second))
-		srv := httptest.NewServer(NewHandler(nodes[id]))
-		defer srv.Close()
-		urls[id] = srv.URL
+		cfg := Config{
+			ID:                 id,
+			HeartbeatInterval:  20 * time.Millisecond,
+			ElectionTimeoutMin: 100 * time.Millisecond,
+			ElectionTimeoutMax: 200 * time.Millisecond,
+		}
+		n := NewNode(cfg, NewHTTPTransport(cfg.ElectionTimeoutMin), &memStorage{}, State{})
+		mux := http.NewServeMux()
+		mux.Handle("/raft/", NewHandler(n))
+		mux.Handle("GET /raft/status", StatusHandler(n))
+		nodes[id], servers[id] = n, httptest.NewServer(mux)
+	}
+	for _, id := range ids {
+		for _, other := range ids {
+			if other != id {
+				nodes[id].cfg.Peers = append(nodes[id].cfg.Peers, servers[other].URL)
+			}
+		}
+	}
+	for _, id := range ids {
+		nodes[id].Start()
+	}
+	defer func() {
+		for _, id := range ids {
+			nodes[id].Stop()
+			servers[id].Close()
+		}
+	}()
+
+	first := waitForLeader(t, nodes["node1"], nodes["node2"], nodes["node3"])
+	t.Logf("%s is leader of term %d", first.ID, first.Term)
+
+	resp, err := http.Get(servers[first.ID].URL + "/raft/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status struct {
+		ID, Role, Leader string
+		Term             int
+	}
+	json.NewDecoder(resp.Body).Decode(&status)
+	resp.Body.Close()
+	if status.ID != first.ID || status.Role != "leader" || status.Term != first.Term {
+		t.Fatalf("GET /raft/status = %+v, want leader %s of term %d", status, first.ID, first.Term)
 	}
 
-	ctx := context.Background()
-	for _, from := range ids {
-		for _, to := range ids {
-			if from == to {
-				continue
-			}
-			vr, err := nodes[from].transport.RequestVote(ctx, urls[to], RequestVoteArgs{Term: 1, CandidateID: from})
-			if err != nil {
-				t.Fatalf("%s -> %s RequestVote: %v", from, to, err)
-			}
-			t.Logf("%s -> %s  RequestVote{term 1}    reply %+v", from, to, vr)
-
-			ar, err := nodes[from].transport.AppendEntries(ctx, urls[to], AppendEntriesArgs{Term: 1, LeaderID: from})
-			if err != nil {
-				t.Fatalf("%s -> %s AppendEntries: %v", from, to, err)
-			}
-			t.Logf("%s -> %s  AppendEntries{term 1}  reply %+v", from, to, ar)
+	t.Logf("shutting down %s", first.ID)
+	nodes[first.ID].Stop()
+	servers[first.ID].Close()
+	var rest []*Node
+	for _, id := range ids {
+		if id != first.ID {
+			rest = append(rest, nodes[id])
 		}
+	}
+	next := waitForLeader(t, rest...)
+	t.Logf("%s is leader of term %d", next.ID, next.Term)
+	if next.Term <= first.Term {
+		t.Fatalf("new leader %+v should be in a later term than %+v", next, first)
 	}
 }
