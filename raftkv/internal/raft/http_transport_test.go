@@ -129,12 +129,14 @@ func TestHandlerRejectsBadRequests(t *testing.T) {
 }
 
 // TestThreeNodesOverHTTP runs three real nodes, each behind its own HTTP
-// server, and lets them elect a leader over HTTP. Then it shuts the leader
-// down and waits for the other two to elect a new one. Run with -v to watch.
+// server, and lets them elect a leader over HTTP. It replicates a command to
+// all three, then shuts the leader down and waits for the other two to
+// elect a new one, which still has the command. Run with -v to watch.
 func TestThreeNodesOverHTTP(t *testing.T) {
 	ids := []string{"node1", "node2", "node3"}
 	nodes := map[string]*Node{}
 	servers := map[string]*httptest.Server{}
+	apps := map[string]*recorder{}
 	for _, id := range ids {
 		cfg := Config{
 			ID:                 id,
@@ -142,7 +144,8 @@ func TestThreeNodesOverHTTP(t *testing.T) {
 			ElectionTimeoutMin: 100 * time.Millisecond,
 			ElectionTimeoutMax: 200 * time.Millisecond,
 		}
-		n := NewNode(cfg, NewHTTPTransport(cfg.ElectionTimeoutMin), &memStorage{}, State{})
+		apps[id] = &recorder{}
+		n := NewNode(cfg, NewHTTPTransport(cfg.ElectionTimeoutMin), &memStorage{}, State{}, apps[id].apply)
 		mux := http.NewServeMux()
 		mux.Handle("/raft/", NewHandler(n))
 		mux.Handle("GET /raft/status", StatusHandler(n))
@@ -182,6 +185,31 @@ func TestThreeNodesOverHTTP(t *testing.T) {
 		t.Fatalf("GET /raft/status = %+v, want leader %s of term %d", status, first.ID, first.Term)
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := json.RawMessage(`{"op":"put","key":"k","value":"v"}`)
+	if _, err := nodes[first.ID].Propose(ctx, cmd); err != nil {
+		t.Fatalf("propose on the leader: %v", err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		done := true
+		for _, id := range ids {
+			done = done && len(apps[id].list()) == 1
+		}
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the command did not reach every node")
+		}
+	}
+	for _, id := range ids {
+		if got := apps[id].list(); got[0] != string(cmd) {
+			t.Fatalf("%s applied %s, want %s", id, got[0], cmd)
+		}
+	}
+	t.Logf("all three nodes applied %s", cmd)
+
 	t.Logf("shutting down %s", first.ID)
 	nodes[first.ID].Stop()
 	servers[first.ID].Close()
@@ -195,5 +223,8 @@ func TestThreeNodesOverHTTP(t *testing.T) {
 	t.Logf("%s is leader of term %d", next.ID, next.Term)
 	if next.Term <= first.Term {
 		t.Fatalf("new leader %+v should be in a later term than %+v", next, first)
+	}
+	if s := nodes[next.ID].Status(); s.LastIndex < 2 {
+		t.Fatalf("new leader's log is missing the command: %+v", s)
 	}
 }

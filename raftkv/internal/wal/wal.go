@@ -1,10 +1,10 @@
 // Package wal is a write-ahead log: an append-only file of JSON records, one
-// per line. Append returns only once its record is flushed to disk (fsync),
-// and Open replays every saved record.
+// per line. Append returns only once its records are flushed to disk
+// (fsync), and Open replays every saved record.
 //
-// Today the single-node store (store.Open) saves each write here before
-// applying it. With Raft, the node will save its log entries, current term
-// and vote here instead, and the store will be rebuilt from committed entries.
+// The Raft node keeps its current term, its vote and its log entries here
+// (raft.FileStorage). The key-value store is not written here: on restart it
+// is rebuilt by re-applying the committed log entries.
 package wal
 
 import (
@@ -72,20 +72,29 @@ func load(f *os.File, replay func(json.RawMessage) error) error {
 	return err
 }
 
-// Append saves rec as one line of JSON and returns once it is on disk.
-// After a failed write the log refuses further appends, since the file may
-// now end in a partial record; restarting drops that record and recovers.
-func (w *WAL) Append(rec any) error {
-	line, err := json.Marshal(rec) // never contains a raw '\n'
-	if err != nil {
-		return err
+// Append saves each record as one line of JSON and returns once they are
+// all on disk, with one fsync for the whole batch. After a failed write the
+// log refuses further appends, since the file may now end in a partial
+// record; restarting drops that record and recovers.
+func (w *WAL) Append(recs ...any) error {
+	var buf []byte
+	for _, rec := range recs {
+		line, err := json.Marshal(rec) // never contains a raw '\n'
+		if err != nil {
+			return err
+		}
+		buf = append(append(buf, line...), '\n')
+	}
+	if len(buf) == 0 {
+		return nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.failed != nil {
 		return w.failed
 	}
-	if _, err = w.file.Write(append(line, '\n')); err == nil {
+	_, err := w.file.Write(buf)
+	if err == nil {
 		err = w.file.Sync()
 	}
 	if err != nil {

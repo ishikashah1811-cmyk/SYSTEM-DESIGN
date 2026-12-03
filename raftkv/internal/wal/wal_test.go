@@ -47,6 +47,27 @@ func TestRecordsSurviveReopen(t *testing.T) {
 	}
 }
 
+func TestAppendSeveralAtOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, _ := open(t, path)
+	if err := w.Append(1, "two", 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(); err != nil { // nothing to write
+		t.Fatal(err)
+	}
+	if err := w.Append(4, func() {}); err == nil { // a func is not JSON
+		t.Fatal("appended a record that is not JSON")
+	}
+	w.Close()
+
+	w, got := open(t, path)
+	defer w.Close()
+	if want := []string{`1`, `"two"`, `3`}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("replayed %q, want %q (a failed batch writes nothing)", got, want)
+	}
+}
+
 func TestHalfWrittenRecordIsDropped(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal.log")
 	os.WriteFile(path, []byte("{\"a\":1}\n{\"b\":"), 0o644)

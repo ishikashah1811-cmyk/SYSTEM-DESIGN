@@ -32,10 +32,15 @@ func (r Role) MarshalText() ([]byte, error) {
 
 // LogEntry is one slot in the replicated log. Raft never looks inside
 // Command: it is whatever the state machine (internal/store) asked to
-// replicate, kept as raw JSON so the log and RPCs stay readable.
+// replicate, kept as raw JSON so the log and RPCs stay readable. A leader
+// starts its term with an entry whose Command is empty (a no-op).
 type LogEntry struct {
 	Term    int             `json:"term"`
 	Command json.RawMessage `json:"command"`
+}
+
+func isNoop(command json.RawMessage) bool {
+	return len(command) == 0 || string(command) == "null"
 }
 
 type RequestVoteArgs struct {
@@ -62,4 +67,8 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
 	Term    int  `json:"term"`    // receiver's currentTerm, so the leader can update itself
 	Success bool `json:"success"` // follower had an entry matching PrevLogIndex and PrevLogTerm
+
+	// On failure, where the follower's log stops matching: the leader
+	// retries from this index instead of going back one entry at a time.
+	ConflictIndex int `json:"conflictIndex,omitempty"`
 }

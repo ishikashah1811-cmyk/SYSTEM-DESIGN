@@ -18,33 +18,30 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// Writes are saved to the write-ahead log, then applied to the in-memory
-	// store, and the log is replayed on restart. Each node still keeps its own
-	// data: once replication is in place, the Raft node takes over the log and
-	// becomes the backend.
-	backend, err := store.Open(filepath.Join(cfg.DataDir, "wal.log"))
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// The Raft node elects a leader with its peers. It keeps its term and vote
-	// in raft.log, answers RequestVote and AppendEntries under /raft/, and
-	// sends its own over HTTP. A reply slower than an election timeout is too
-	// late to be useful, so that is the RPC timeout.
+	// The Raft node keeps its term, vote and log in raft.log, answers
+	// RequestVote and AppendEntries under /raft/, and sends its own over
+	// HTTP. A reply slower than an election timeout is too late to be
+	// useful, so that is the RPC timeout.
 	raftStorage, saved, err := raft.OpenFileStorage(filepath.Join(cfg.DataDir, "raft.log"))
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	// Every node keeps its own copy of the store in memory. Writes go to the
+	// leader, which replicates them through the Raft log; each node applies
+	// a write to its copy once it is committed. The store is not saved to
+	// disk: after a restart it is rebuilt from the log.
+	kv := store.New()
 	node := raft.NewNode(raft.Config{
 		ID:                 cfg.NodeID,
 		Peers:              cfg.Peers,
 		HeartbeatInterval:  cfg.HeartbeatInterval,
 		ElectionTimeoutMin: cfg.ElectionTimeoutMin,
 		ElectionTimeoutMax: cfg.ElectionTimeoutMax,
-	}, raft.NewHTTPTransport(cfg.ElectionTimeoutMin), raftStorage, saved)
+	}, raft.NewHTTPTransport(cfg.ElectionTimeoutMin), raftStorage, saved, server.ApplyTo(kv))
 
 	mux := http.NewServeMux()
-	mux.Handle("/kv/", server.New(backend))
+	mux.Handle("/kv/", server.New(server.Replicated(kv, node)))
 	mux.Handle("/raft/", raft.NewHandler(node))
 	mux.Handle("GET /raft/status", raft.StatusHandler(node))
 
@@ -61,6 +58,5 @@ func main() {
 	err = srv.ListenAndServe()
 	node.Stop()
 	raftStorage.Close()
-	backend.Close()
 	log.Fatal(err)
 }

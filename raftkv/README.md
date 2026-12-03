@@ -1,20 +1,84 @@
 # raftkv
-A replicated key-value store built on Raft (work in progress). Currently: nodes elect a leader,
-and each node saves its data to disk, but each still keeps its own data until replication is added.
+A replicated key-value store built on Raft. Three nodes elect a leader; every write goes to the
+leader, is copied to the others, and is confirmed once a majority of nodes have saved it to disk.
+Every node keeps a full copy of the data, so the store keeps working, and loses nothing it
+confirmed, while any one of the three nodes is down.
 
 ## Run
     go test ./...
     go run ./cmd/server
+
+A single node with no `PEERS` is a cluster of one: it elects itself and accepts writes alone.
 
 ## Try it
     curl -X PUT localhost:3001/kv/name -d '{"value":"hello"}'
     curl localhost:3001/kv/name
     curl -X DELETE localhost:3001/kv/name
 
-## Data survives restarts
-Every write is appended to `data/<NODE_ID>/wal.log` and flushed to disk (fsync) before the
-reply is sent, then applied in memory. On startup the log is replayed to rebuild the data.
-A half-written last line, left by a crash in the middle of a write, is dropped.
+## Run three nodes
+Start three nodes on one machine, each in its own terminal (Git Bash on Windows):
+
+    NODE_ID=node1 PORT=3001 PEERS=http://localhost:3002,http://localhost:3003 go run ./cmd/server
+    NODE_ID=node2 PORT=3002 PEERS=http://localhost:3001,http://localhost:3003 go run ./cmd/server
+    NODE_ID=node3 PORT=3003 PEERS=http://localhost:3001,http://localhost:3002 go run ./cmd/server
+
+Once two are running, one of them logs `became leader with 2 of 3 votes` and the others log
+`following`. Ask any node what it believes:
+
+    curl localhost:3001/raft/status
+    {"id":"node1","role":"follower","term":1,"leader":"node2","lastIndex":1,"commitIndex":1}
+
+`lastIndex` is how many entries the node's log holds, and `commitIndex` how many of them are
+committed. A new leader always starts its term with an empty entry, so after the first election
+both are 1.
+
+### Writes go to the leader
+Say node2 is the leader (port 3002):
+
+    curl -X PUT localhost:3002/kv/name -d '{"value":"ishika"}'
+    {"ok":true}
+
+Read it back from any node:
+
+    curl localhost:3001/kv/name
+    curl localhost:3003/kv/name
+
+A write sent to a follower is refused, with the name of the leader to send it to:
+
+    curl -X PUT localhost:3001/kv/name -d '{"value":"x"}'
+    503 {"error":"this node is not the leader, send writes to the leader","leader":"node2"}
+
+Reads are answered by whichever node you ask, from its own copy. A follower can be a moment
+behind the leader.
+
+### Nothing confirmed is lost
+- Press Ctrl+C in the leader's terminal. Within about a second the other two elect a new leader,
+  which still has every confirmed write, and writes to it keep working.
+- Start the old leader again. It rejoins as a follower and receives the writes it missed.
+- Stop both followers and write to the leader: after 5 seconds it answers
+  `503 write not confirmed`, because it cannot reach a majority. That write may still be kept
+  once the others return, or it may be dropped, so the client should check or retry.
+- Stop all three and start them again: every node rebuilds its data from its log.
+
+To watch the same thing in a test, over real HTTP connections:
+
+    go test ./internal/raft -run ThreeNodes -v
+
+## How a write flows
+1. `PUT /kv/name` reaches the leader. The server turns it into a command,
+   `{"op":"put","key":"name","value":"ishika"}`.
+2. The leader appends the command to its log, saves it to `raft.log` (fsync), and sends it to
+   both followers in `append-entries`.
+3. Each follower checks that its log matches the leader's up to that point, saves the entry
+   (fsync), and replies yes.
+4. With its own copy and one follower's, the leader has a majority (2 of 3): the entry is
+   committed. The leader applies it to its key-value map and answers the client `{"ok":true}`.
+5. The next `append-entries` tells the followers the new commit index, and they apply the entry
+   to their own maps.
+
+If a follower's log does not match (it was down, or kept entries from an old leader that never
+committed them), it replies no, with the index to retry from. The leader then sends the entries
+from there on, and the follower replaces anything that conflicts.
 
 ## Node-to-node messages
 Nodes talk to each other with the two Raft messages, each a JSON POST over HTTP:
@@ -24,37 +88,31 @@ Nodes talk to each other with the two Raft messages, each a JSON POST over HTTP:
 | `/raft/request-vote` | a candidate | "vote for me in this term" |
 | `/raft/append-entries` | the leader | "add these log entries", or with none, "I am still the leader" |
 
-The leader sends `append-entries` with no entries (a heartbeat) every 50ms. A node that hears
-nothing from a leader for 150-300ms starts an election with `request-vote`.
+The leader sends `append-entries` every 50ms, and right away when there is a new write. A node
+that hears nothing from a leader for 150-300ms starts an election with `request-vote`. A node
+only votes for a candidate whose log is at least as up to date as its own, so the winner always
+has every committed write.
 
-## Leader election
-Start three nodes on one machine, each in its own terminal (Git Bash on Windows):
+## What is saved to disk
+Each node has one file, `data/<NODE_ID>/raft.log`, with one JSON line per change:
 
-    NODE_ID=node1 PORT=3001 PEERS=http://localhost:3002,http://localhost:3003 go run ./cmd/server
-    NODE_ID=node2 PORT=3002 PEERS=http://localhost:3001,http://localhost:3003 go run ./cmd/server
-    NODE_ID=node3 PORT=3003 PEERS=http://localhost:3001,http://localhost:3002 go run ./cmd/server
+    {"term":1,"votedFor":"node2"}
+    {"index":1,"entry":{"term":1,"command":null}}
+    {"index":2,"entry":{"term":1,"command":{"op":"put","key":"name","value":"ishika"}}}
 
-Once two are running, one of them logs `became leader with 2 of 3 votes` and the others log
-`following`. Until then the first node keeps starting elections it cannot win, which is expected.
-Ask any node what it believes:
+Lines with `term` and `votedFor` record the node's current term and vote, so it never votes
+twice in one term. Lines with `index` and `entry` are log entries; an entry written again at an
+index replaces the one there and everything after it. Each change is flushed to disk (fsync)
+before the node acts on it. A half-written last line, left by a crash in the middle of a write,
+is dropped on startup.
 
-    curl localhost:3001/raft/status
-    {"id":"node1","role":"follower","term":1,"leader":"node2"}
-
-Press Ctrl+C in the leader's terminal and, within about a second, the other two elect a new leader
-in a higher term. Start the old leader again and it rejoins as a follower.
-
-Each node saves its current term and vote to `data/<NODE_ID>/raft.log` before acting on them, so a
-restarted node never votes twice in the same term.
-
-To watch the same thing in a test, over real HTTP connections:
-
-    go test ./internal/raft -run ThreeNodes -v
+The key-value map itself is only kept in memory. On startup it is empty and is rebuilt by
+applying the committed entries again, as soon as the node learns which entries are committed.
 
 ## Run three nodes with Docker
     docker compose up --build
 
-The nodes listen on localhost:3001, 3002 and 3003, and elect a leader the same way.
+The nodes listen on localhost:3001, 3002 and 3003 (node1, node2 and node3).
 
 ## Configuration
 Environment variables, all optional:
@@ -64,25 +122,24 @@ Environment variables, all optional:
 | `NODE_ID` | `node1` | Name of this node |
 | `PORT` | `3001` | HTTP port |
 | `PEERS` | none | Comma-separated base URLs of the other nodes, e.g. `http://node2:3000` |
-| `DATA_DIR` | `data/<NODE_ID>` | Folder for `wal.log` (the data) and `raft.log` (term and vote) |
-| `HEARTBEAT_INTERVAL` | `50ms` | How often the leader sends heartbeats |
+| `DATA_DIR` | `data/<NODE_ID>` | Folder for `raft.log` |
+| `HEARTBEAT_INTERVAL` | `50ms` | How often the leader sends `append-entries` |
 | `ELECTION_TIMEOUT_MIN` / `_MAX` | `150ms` / `300ms` | Range for the random election timeout |
 
 ## Layout
-    cmd/server/        wiring: config -> store -> HTTP API
+    cmd/server/        wiring: config -> raft.log -> Raft node -> HTTP API
     internal/config/   settings from environment variables
-    internal/server/   HTTP API; talks to a Backend (Get for reads, Propose for writes)
-    internal/store/    key-value state machine (Apply); Durable saves each write to the WAL first
-    internal/raft/     consensus: leader election, RPC types, Transport, HTTP transport, /raft/ handlers
-    internal/wal/      append-only JSON-lines file, fsync per record, replayed on startup
+    internal/server/   HTTP API; Replicated turns writes into Raft commands, ApplyTo applies them
+    internal/store/    key-value state machine: Apply one command, Get a value
+    internal/raft/     consensus: leader election, log replication, commit, storage, HTTP transport
+    internal/wal/      append-only JSON-lines file, fsync per batch, replayed on startup
 
-Writes today flow `server -> store.Durable -> wal.Append, then store.Apply`. With Raft they
-will flow `server -> raft.Node -> wal + peers -> store.Apply`. `raft` treats commands as
-opaque JSON and never imports `store`.
+A write flows `server -> raft.Node.Propose -> raft.log + peers -> commit -> store.Apply` on every
+node. `raft` treats commands as opaque JSON and never imports `store`.
 
 ## Roadmap
 - [x] Day 1: HTTP API over an in-memory store
 - [x] Day 2: write-ahead log (`internal/wal`): append records to a file, fsync, replay on startup
 - [x] Day 3: send RequestVote and AppendEntries to peers over HTTP (`internal/raft/http_transport.go`)
 - [x] Days 4-9, part 1: leader election: election timer, voting rules, heartbeats, term and vote saved to disk
-- [ ] Days 4-9, part 2: log replication and commit (`internal/raft/node.go`)
+- [x] Days 4-9, part 2: log replication and commit: writes go through the leader and are confirmed by a majority

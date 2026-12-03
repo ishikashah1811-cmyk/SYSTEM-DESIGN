@@ -1,18 +1,30 @@
 package raft
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"testing"
+	"time"
+)
 
 // newTestNode returns an unstarted node with no peers, for calling its
-// handlers directly.
-func newTestNode(saved State) (*Node, *memStorage) {
+// handlers directly, along with its storage and state machine.
+func newTestNode(saved State) (*Node, *memStorage, *recorder) {
 	st := &memStorage{state: saved}
+	st.state.Log = slices.Clone(saved.Log)
+	rec := &recorder{}
 	cfg := testTiming
 	cfg.ID = "me"
-	return NewNode(cfg, nil, st, saved), st
+	return NewNode(cfg, nil, st, saved, rec.apply), st, rec
+}
+
+func entry(term int, command string) LogEntry {
+	return LogEntry{Term: term, Command: json.RawMessage(command)}
 }
 
 func TestRequestVoteRules(t *testing.T) {
-	n, st := newTestNode(State{Term: 2})
+	n, st, _ := newTestNode(State{Term: 2})
 	for i, step := range []struct {
 		args RequestVoteArgs
 		want RequestVoteReply
@@ -27,13 +39,13 @@ func TestRequestVoteRules(t *testing.T) {
 			t.Fatalf("step %d: %+v answered %+v, want %+v", i, step.args, got, step.want)
 		}
 	}
-	if want := (State{Term: 3, VotedFor: "b"}); st.saved() != want {
-		t.Fatalf("saved %+v, want %+v", st.saved(), want)
+	if got := st.saved(); got.Term != 3 || got.VotedFor != "b" {
+		t.Fatalf("saved %+v, want term 3 and a vote for b", got)
 	}
 }
 
 func TestVoteOnlyForUpToDateLog(t *testing.T) {
-	n, _ := newTestNode(State{Term: 5})
+	n, _, _ := newTestNode(State{Term: 5})
 	n.log = []LogEntry{{Term: 1}, {Term: 3}} // last entry: index 2, term 3
 	for i, c := range []struct {
 		lastIndex, lastTerm int
@@ -53,7 +65,7 @@ func TestVoteOnlyForUpToDateLog(t *testing.T) {
 }
 
 func TestAppendEntriesRules(t *testing.T) {
-	n, _ := newTestNode(State{Term: 2})
+	n, _, _ := newTestNode(State{Term: 2})
 	n.role = Candidate
 
 	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 1, LeaderID: "old"}); r.Success || r.Term != 2 {
@@ -70,8 +82,8 @@ func TestAppendEntriesRules(t *testing.T) {
 		t.Fatalf("a candidate should follow this term's leader: %+v", s)
 	}
 
-	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 3, LeaderID: "M", PrevLogIndex: 1, PrevLogTerm: 1}); r.Success || r.Term != 3 {
-		t.Fatalf("missing previous entry: %+v", r)
+	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 3, LeaderID: "M", PrevLogIndex: 1, PrevLogTerm: 1}); r.Success || r.Term != 3 || r.ConflictIndex != 1 {
+		t.Fatalf("missing previous entry: %+v, want a retry from index 1", r)
 	}
 	if s := n.Status(); s.Term != 3 || s.Leader != "M" {
 		t.Fatalf("should follow the newer leader: %+v", s)
@@ -82,19 +94,92 @@ func TestAppendEntriesRules(t *testing.T) {
 }
 
 func TestVoteSurvivesRestart(t *testing.T) {
-	n, st := newTestNode(State{})
+	n, st, _ := newTestNode(State{})
 	if r := n.HandleRequestVote(RequestVoteArgs{Term: 5, CandidateID: "a"}); !r.VoteGranted {
 		t.Fatalf("first vote refused: %+v", r)
 	}
-	restarted := NewNode(n.cfg, nil, st, st.saved())
+	restarted := NewNode(n.cfg, nil, st, st.saved(), nil)
 	if r := restarted.HandleRequestVote(RequestVoteArgs{Term: 5, CandidateID: "b"}); r.VoteGranted {
 		t.Fatal("voted twice in term 5 after a restart")
 	}
 }
 
-func TestSingleNodeElectsItself(t *testing.T) {
-	n, _ := newTestNode(State{})
+func TestAppendEntriesFixesConflicts(t *testing.T) {
+	// This follower kept entries 3 to 5 from a term-2 leader that never
+	// committed them. The term-3 leader has different entries 3 and 4.
+	old := []LogEntry{entry(1, `"a"`), entry(1, `"b"`), entry(2, `"x"`), entry(2, `"y"`), entry(2, `"z"`)}
+	n, st, rec := newTestNode(State{Term: 2, Log: old})
+	leaderLog := []LogEntry{entry(1, `"a"`), entry(1, `"b"`), entry(3, `"c"`), entry(3, `"d"`)}
+	send := func(prev int, entries []LogEntry, commit int) AppendEntriesReply {
+		return n.HandleAppendEntries(AppendEntriesArgs{
+			Term: 3, LeaderID: "L", PrevLogIndex: prev, PrevLogTerm: leaderLog[prev-1].Term,
+			Entries: entries, LeaderCommit: commit,
+		})
+	}
+
+	// Entry 4 is from term 2 here, but term 3 at the leader. Every term-2
+	// entry is suspect, so the leader should retry from the first one.
+	if r := send(4, nil, 0); r.Success || r.ConflictIndex != 3 {
+		t.Fatalf("mismatch at 4: %+v, want a retry from index 3", r)
+	}
+	// A leader whose entry 2 is from another term goes back to the start.
+	r := n.HandleAppendEntries(AppendEntriesArgs{Term: 3, LeaderID: "L", PrevLogIndex: 2, PrevLogTerm: 9})
+	if r.Success || r.ConflictIndex != 1 {
+		t.Fatalf("mismatch at 2: %+v, want a retry from index 1", r)
+	}
+	if r := send(2, nil, 0); !r.Success {
+		t.Fatalf("matching entry 2: %+v", r)
+	}
+
+	// From entry 3 on, the leader's entries replace the follower's.
+	if r := send(2, leaderLog[2:], 4); !r.Success {
+		t.Fatalf("replacing entries 3 to 5: %+v", r)
+	}
+	if !slices.EqualFunc(n.log, leaderLog, sameEntry) {
+		t.Fatalf("log is %v, want %v", n.log, leaderLog)
+	}
+	if !slices.EqualFunc(st.saved().Log, leaderLog, sameEntry) {
+		t.Fatalf("saved log is %v, want %v", st.saved().Log, leaderLog)
+	}
+	if s := n.Status(); s.CommitIndex != 4 {
+		t.Fatalf("commit index %d, want 4", s.CommitIndex)
+	}
+	if got, want := rec.list(), []string{`"a"`, `"b"`, `"c"`, `"d"`}; !slices.Equal(got, want) {
+		t.Fatalf("applied %v, want %v", got, want)
+	}
+
+	// A delayed copy of an older message must not cut off entry 4.
+	if r := send(2, leaderLog[2:3], 3); !r.Success {
+		t.Fatalf("old message: %+v", r)
+	}
+	if len(n.log) != 4 || n.Status().CommitIndex != 4 {
+		t.Fatalf("old message changed the log: %v, %+v", n.log, n.Status())
+	}
+	// A log that is too short asks for the entries it lacks.
+	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 3, LeaderID: "L", PrevLogIndex: 9, PrevLogTerm: 3}); r.Success || r.ConflictIndex != 5 {
+		t.Fatalf("gap after the log: %+v, want a retry from index 5", r)
+	}
+}
+
+func sameEntry(a, b LogEntry) bool {
+	return a.Term == b.Term && string(a.Command) == string(b.Command)
+}
+
+func TestSingleNodeElectsItselfAndCommits(t *testing.T) {
+	n, st, rec := newTestNode(State{})
 	n.Start()
 	defer n.Stop()
 	waitForLeader(t, n)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if v, err := n.Propose(ctx, json.RawMessage(`"x"`)); err != nil || v != 1 {
+		t.Fatalf("propose: %v, %v", v, err)
+	}
+	if got := rec.list(); !slices.Equal(got, []string{`"x"`}) {
+		t.Fatalf("applied %v", got)
+	}
+	// The saved log holds the leader's empty first entry and then "x".
+	if log := st.saved().Log; len(log) != 2 || !isNoop(log[0].Command) || string(log[1].Command) != `"x"` {
+		t.Fatalf("saved log %v", log)
+	}
 }

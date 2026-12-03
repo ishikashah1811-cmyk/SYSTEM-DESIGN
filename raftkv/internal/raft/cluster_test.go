@@ -2,7 +2,10 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -22,17 +25,49 @@ type memStorage struct {
 	state State
 }
 
-func (m *memStorage) Save(s State) error {
+func (m *memStorage) SaveTermAndVote(term int, votedFor string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.state = s
+	m.state.Term, m.state.VotedFor = term, votedFor
+	return nil
+}
+
+func (m *memStorage) SaveEntries(from int, entries []LogEntry) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if from < 1 || from > len(m.state.Log)+1 {
+		return fmt.Errorf("entry %d does not follow a log of %d entries", from, len(m.state.Log))
+	}
+	m.state.Log = append(m.state.Log[:from-1], entries...)
 	return nil
 }
 
 func (m *memStorage) saved() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.state
+	s := m.state
+	s.Log = slices.Clone(s.Log)
+	return s
+}
+
+// recorder is a state machine for tests: it keeps every command applied to
+// it, in order. Each value Propose gets back is the command's position.
+type recorder struct {
+	mu      sync.Mutex
+	applied []string
+}
+
+func (r *recorder) apply(command json.RawMessage) any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.applied = append(r.applied, string(command))
+	return len(r.applied)
+}
+
+func (r *recorder) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.applied)
 }
 
 // network delivers RPCs between nodes in one process by calling the target
@@ -113,6 +148,7 @@ type cluster struct {
 	ids     []string
 	net     *network
 	storage map[string]*memStorage
+	apps    map[string]*recorder // each node's state machine, new at every restart
 }
 
 func newCluster(t *testing.T, ids ...string) *cluster {
@@ -120,6 +156,7 @@ func newCluster(t *testing.T, ids ...string) *cluster {
 		ids:     ids,
 		net:     &network{nodes: map[string]*Node{}, cut: map[[2]string]bool{}},
 		storage: map[string]*memStorage{},
+		apps:    map[string]*recorder{},
 	}
 	for _, id := range ids {
 		c.storage[id] = &memStorage{}
@@ -137,7 +174,8 @@ func (c *cluster) newNode(id string) *Node {
 			cfg.Peers = append(cfg.Peers, other)
 		}
 	}
-	return NewNode(cfg, endpoint{c.net, id}, c.storage[id], c.storage[id].saved())
+	c.apps[id] = &recorder{} // memory is lost in a crash; only storage stays
+	return NewNode(cfg, endpoint{c.net, id}, c.storage[id], c.storage[id].saved(), c.apps[id].apply)
 }
 
 func (c *cluster) node(id string) *Node {
@@ -187,6 +225,48 @@ func (c *cluster) stopAll() {
 	c.net.mu.Unlock()
 	for _, n := range ns {
 		n.Stop()
+	}
+}
+
+// propose sends command to the leader agreed on by the nodes ids and waits
+// for it to commit. It returns what the leader's state machine returned.
+func (c *cluster) propose(t *testing.T, ids []string, command string) any {
+	t.Helper()
+	leader := waitForLeader(t, c.nodes(ids...)...)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	v, err := c.node(leader.ID).Propose(ctx, json.RawMessage(command))
+	if err != nil {
+		t.Fatalf("propose %s on %s: %v", command, leader.ID, err)
+	}
+	return v
+}
+
+// waitApplied waits until every node in ids has applied exactly the
+// commands in want, in order. Along the way it fails the test if a node
+// ever applies anything that is not a prefix of want.
+func (c *cluster) waitApplied(t *testing.T, want []string, ids ...string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		done := true
+		for _, id := range ids {
+			got := c.apps[id].list()
+			if len(got) > len(want) || !slices.Equal(got, want[:len(got)]) {
+				t.Fatalf("%s applied %v, which does not match %v", id, got, want)
+			}
+			done = done && len(got) == len(want)
+		}
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			for _, id := range ids {
+				t.Logf("%s applied %v", id, c.apps[id].list())
+			}
+			t.Fatalf("not every node applied %v after 5s", want)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -284,7 +364,7 @@ func TestLeaderStaysWhileHealthy(t *testing.T) {
 	c.start()
 	first := waitForLeader(t, c.nodes(c.ids...)...)
 	time.Sleep(10 * testTiming.ElectionTimeoutMax) // heartbeats should prevent any new election
-	if now := waitForLeader(t, c.nodes(c.ids...)...); now != first {
+	if now := waitForLeader(t, c.nodes(c.ids...)...); now.ID != first.ID || now.Term != first.Term {
 		t.Fatalf("leader changed from %+v to %+v with nothing wrong", first, now)
 	}
 }
@@ -342,4 +422,122 @@ func TestNoLeaderWithoutMajority(t *testing.T) {
 			t.Fatalf("%s never started an election", id)
 		}
 	}
+}
+
+func TestReplicatesToEveryNode(t *testing.T) {
+	c := newCluster(t, "n1", "n2", "n3")
+	c.start()
+	var want []string
+	for i := 1; i <= 5; i++ {
+		cmd := fmt.Sprintf(`"x%d"`, i)
+		if v := c.propose(t, c.ids, cmd); v != i {
+			t.Fatalf("propose %s returned %v, want position %d", cmd, v, i)
+		}
+		want = append(want, cmd)
+	}
+	c.waitApplied(t, want, c.ids...)
+}
+
+func TestProposeOnFollower(t *testing.T) {
+	c := newCluster(t, "n1", "n2", "n3")
+	c.start()
+	leader := waitForLeader(t, c.nodes(c.ids...)...)
+	for _, id := range except(c.ids, leader.ID) {
+		_, err := c.node(id).Propose(context.Background(), json.RawMessage(`"x"`))
+		var notLeader *NotLeaderError
+		if !errors.As(err, &notLeader) || notLeader.Leader != leader.ID {
+			t.Fatalf("propose on follower %s: got %v, want NotLeaderError naming %s", id, err, leader.ID)
+		}
+	}
+}
+
+func TestFollowerCatchesUp(t *testing.T) {
+	c := newCluster(t, "n1", "n2", "n3")
+	c.start()
+	leader := waitForLeader(t, c.nodes(c.ids...)...)
+	behind := except(c.ids, leader.ID)[0]
+	c.crash(behind)
+
+	// Two of three nodes are still a majority, so writes keep committing.
+	up := except(c.ids, behind)
+	want := []string{`"a"`, `"b"`, `"c"`}
+	for _, cmd := range want {
+		c.propose(t, up, cmd)
+	}
+	c.waitApplied(t, want, up...)
+
+	c.restart(behind) // gets the entries it missed from the leader
+	c.waitApplied(t, want, c.ids...)
+}
+
+func TestCommittedSurvivesLeaderCrash(t *testing.T) {
+	c := newCluster(t, "n1", "n2", "n3")
+	c.start()
+	c.propose(t, c.ids, `"before"`)
+	old := waitForLeader(t, c.nodes(c.ids...)...)
+
+	c.crash(old.ID)
+	rest := except(c.ids, old.ID)
+	c.propose(t, rest, `"after"`) // the new leader still has "before"
+	c.waitApplied(t, []string{`"before"`, `"after"`}, rest...)
+
+	c.restart(old.ID)
+	c.waitApplied(t, []string{`"before"`, `"after"`}, c.ids...)
+}
+
+func TestNoCommitWithoutMajority(t *testing.T) {
+	c := newCluster(t, "n1", "n2", "n3")
+	c.start()
+	c.propose(t, c.ids, `"a"`)
+	old := waitForLeader(t, c.nodes(c.ids...)...)
+
+	// Cut off, the old leader still accepts a write but cannot commit it.
+	c.net.partition(old.ID)
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.node(old.ID).Propose(context.Background(), json.RawMessage(`"lost"`))
+		result <- err
+	}()
+
+	// The other two elect a new leader and keep going without it.
+	rest := except(c.ids, old.ID)
+	c.propose(t, rest, `"b"`)
+	select {
+	case err := <-result:
+		t.Fatalf("write on the cut-off leader finished with %v, want it to wait", err)
+	default:
+	}
+
+	// Back on the network, the old leader steps down, its uncommitted
+	// entry is replaced by the new leader's, and its caller hears so.
+	c.net.heal()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrLeadershipLost) {
+			t.Fatalf("write on the old leader: got %v, want ErrLeadershipLost", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("write on the old leader never finished")
+	}
+	c.waitApplied(t, []string{`"a"`, `"b"`}, c.ids...) // never "lost"
+}
+
+func TestRestartWholeCluster(t *testing.T) {
+	c := newCluster(t, "n1", "n2", "n3")
+	c.start()
+	want := []string{`"a"`, `"b"`, `"c"`}
+	for _, cmd := range want {
+		c.propose(t, c.ids, cmd)
+	}
+	c.waitApplied(t, want, c.ids...)
+
+	for _, id := range c.ids {
+		c.crash(id)
+	}
+	for _, id := range c.ids {
+		c.restart(id) // starts with an empty state machine
+	}
+	c.waitApplied(t, want, c.ids...) // rebuilt from the saved logs
+	c.propose(t, c.ids, `"d"`)
+	c.waitApplied(t, append(want, `"d"`), c.ids...)
 }

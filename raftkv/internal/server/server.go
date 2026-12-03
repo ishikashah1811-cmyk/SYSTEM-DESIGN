@@ -4,22 +4,28 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
+	"time"
 
+	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/raftkv/internal/raft"
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/raftkv/internal/store"
 )
 
-const maxBody = 1 << 20
+const (
+	maxBody = 1 << 20
+	// writeTimeout is how long a write waits to be committed before the
+	// client is told it could not be confirmed.
+	writeTimeout = 5 * time.Second
+)
 
 // Backend is what the HTTP API needs from the rest of the node. Reads are
 // served from local state; writes go through Propose, which returns once the
 // command has been applied.
 //
-// Today the server runs on store.Durable, which saves each write to the
-// write-ahead log and then applies it. With Raft the backend will be the Raft
-// node: Propose then returns only after the entry commits, and fails on a
-// follower.
+// The real server uses Replicated, where Propose returns only after a
+// majority of nodes have saved the command, and fails on a follower.
 type Backend interface {
 	Get(key string) (value string, ok bool)
 	Propose(ctx context.Context, cmd store.Command) (store.Result, error)
@@ -43,11 +49,27 @@ func reply(w http.ResponseWriter, status int, body any) {
 	json.NewEncoder(w).Encode(body)
 }
 
-// writeFailed reports a write the backend could not save. The details go to
-// the server log, not to the client.
+// writeFailed reports a write that did not go through. Unexpected errors
+// are logged in full, and the client only gets msg.
 func writeFailed(w http.ResponseWriter, msg string, err error) {
-	log.Printf("%s: %v", msg, err)
-	reply(w, http.StatusInternalServerError, map[string]string{"error": msg})
+	var notLeader *raft.NotLeaderError
+	switch {
+	case errors.As(err, &notLeader):
+		// Writes go to the leader. Tell the client which node that is.
+		reply(w, http.StatusServiceUnavailable, map[string]string{
+			"error":  "this node is not the leader, send writes to the leader",
+			"leader": notLeader.Leader,
+		})
+	case errors.Is(err, raft.ErrLeadershipLost), errors.Is(err, context.DeadlineExceeded):
+		// The command was logged but not committed in time. It may still
+		// commit later, or it may be dropped.
+		reply(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "write not confirmed: it may or may not have been saved, try again",
+		})
+	default:
+		log.Printf("%s: %v", msg, err)
+		reply(w, http.StatusInternalServerError, map[string]string{"error": msg})
+	}
 }
 
 // New returns the HTTP handler for the key-value API.
@@ -73,8 +95,10 @@ func New(b Backend) http.Handler {
 			reply(w, http.StatusBadRequest, map[string]string{"error": "value must be a string"})
 			return
 		}
+		ctx, cancel := context.WithTimeout(r.Context(), writeTimeout)
+		defer cancel()
 		cmd := store.Command{Op: store.OpPut, Key: r.PathValue("key"), Value: *body.Value}
-		if _, err := b.Propose(r.Context(), cmd); err != nil {
+		if _, err := b.Propose(ctx, cmd); err != nil {
 			writeFailed(w, "could not save", err)
 			return
 		}
@@ -82,7 +106,9 @@ func New(b Backend) http.Handler {
 	})
 
 	mux.HandleFunc("DELETE /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
-		res, err := b.Propose(r.Context(), store.Command{Op: store.OpDelete, Key: r.PathValue("key")})
+		ctx, cancel := context.WithTimeout(r.Context(), writeTimeout)
+		defer cancel()
+		res, err := b.Propose(ctx, store.Command{Op: store.OpDelete, Key: r.PathValue("key")})
 		if err != nil {
 			writeFailed(w, "could not delete", err)
 			return

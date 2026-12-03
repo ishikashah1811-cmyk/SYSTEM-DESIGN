@@ -23,7 +23,9 @@ type Result struct {
 	Existed bool
 }
 
-func (c Command) validate() error {
+// Validate reports whether the store can apply c. Commands are checked before
+// they are logged, since a logged command can never be taken back.
+func (c Command) Validate() error {
 	switch c.Op {
 	case OpPut, OpDelete:
 		return nil
@@ -34,7 +36,7 @@ func (c Command) validate() error {
 // Apply runs cmd against the store. It must stay deterministic: nodes that
 // apply the same commands in the same order must end up in the same state.
 func (s *Store) Apply(cmd Command) (Result, error) {
-	if err := cmd.validate(); err != nil {
+	if err := cmd.Validate(); err != nil {
 		return Result{}, err
 	}
 	s.mu.Lock()
