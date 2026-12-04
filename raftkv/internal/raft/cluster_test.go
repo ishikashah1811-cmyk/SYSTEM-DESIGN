@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"testing"
@@ -66,13 +67,17 @@ func (m *memStorage) saved() State {
 type recorder struct {
 	mu       sync.Mutex
 	applied  []string
-	restores int // how many snapshots it was restored from
+	restores int      // how many snapshots it was restored from
+	history  *history // if set, every command applied is checked against it
 }
 
 func (r *recorder) Apply(command json.RawMessage) any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.applied = append(r.applied, string(command))
+	if r.history != nil {
+		r.history.check(r.applied[len(r.applied)-1:], len(r.applied)-1)
+	}
 	return len(r.applied)
 }
 
@@ -89,6 +94,9 @@ func (r *recorder) Restore(data json.RawMessage) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.history != nil {
+		r.history.check(applied, 0)
+	}
 	r.applied = applied
 	r.restores++
 	return nil
@@ -107,14 +115,48 @@ func (r *recorder) list() []string {
 }
 
 // network delivers RPCs between nodes in one process by calling the target
-// node directly. Links can be cut, and a crashed node is taken off it.
+// node directly. Links can be cut, and a crashed node is taken off it. With
+// faults set, it also loses, delays and duplicates messages, as a real
+// network can.
 type network struct {
-	mu    sync.Mutex
-	nodes map[string]*Node
-	cut   map[[2]string]bool // {from, to} pairs that drop every message
+	mu      sync.Mutex
+	members map[string]*member
+	cut     map[[2]string]bool // {from, to} pairs that drop every message
+	faults  *faults            // nil: every message arrives at once, exactly once
+	late    sync.WaitGroup     // duplicate messages still on their way
 }
 
-var errUnreachable = errors.New("unreachable")
+// member is a running node on the network, with its state machine.
+type member struct {
+	node *Node
+	app  *recorder
+
+	// Held for reading while a message is handled, and for writing by a
+	// crash, which waits for those messages and then marks the node down:
+	// a crashed node must not change its saved state any more.
+	mu   sync.RWMutex
+	down bool
+}
+
+// faults says how often the network misbehaves. Each message is lost on the
+// way there with probability dropRequest, has its answer lost with
+// probability dropReply (the target has acted on it, but the sender never
+// hears), and is delivered again later with probability duplicate. Every
+// message is delayed by up to maxDelay, so messages also arrive out of order.
+//
+// As on a real network, a lost message or answer is not reported: the
+// sender waits until it gives up. The same goes for a cut link. Only a
+// message to a crashed node fails at once, as a connection to a process
+// that is not running is refused.
+type faults struct {
+	dropRequest, dropReply, duplicate float64
+	maxDelay                          time.Duration
+}
+
+var (
+	errUnreachable = errors.New("unreachable")
+	errCut         = errors.New("link cut")
+)
 
 // partition cuts every link between a node in group and a node outside it.
 func (n *network) partition(group ...string) {
@@ -124,13 +166,20 @@ func (n *network) partition(group ...string) {
 	for _, id := range group {
 		in[id] = true
 	}
-	for a := range n.nodes {
-		for b := range n.nodes {
+	for a := range n.members {
+		for b := range n.members {
 			if in[a] != in[b] {
 				n.cut[[2]string{a, b}] = true
 			}
 		}
 	}
+}
+
+// cutLink cuts the link from one node to another, in that direction only.
+func (n *network) cutLink(from, to string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.cut[[2]string{from, to}] = true
 }
 
 // heal restores every link.
@@ -140,15 +189,106 @@ func (n *network) heal() {
 	n.cut = map[[2]string]bool{}
 }
 
-func (n *network) target(from, to string) (*Node, error) {
+func (n *network) setFaults(f *faults) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	_, alive := n.nodes[from]
-	node, ok := n.nodes[to]
-	if !alive || !ok || n.cut[[2]string{from, to}] {
+	n.faults = f
+}
+
+func (n *network) target(from, to string) (*member, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.cut[[2]string{from, to}] {
+		return nil, errCut
+	}
+	_, alive := n.members[from]
+	m, ok := n.members[to]
+	if !alive || !ok {
 		return nil, errUnreachable
 	}
-	return node, nil
+	return m, nil
+}
+
+// deliver hands one message from one node to another: handle calls the
+// target's handler and returns its answer.
+func (n *network) deliver(ctx context.Context, from, to string, handle func(*Node) any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	n.mu.Lock()
+	f := n.faults
+	n.mu.Unlock()
+	var dropRequest, dropReply, duplicate bool
+	if f != nil {
+		dropRequest, dropReply, duplicate = chance(f.dropRequest), chance(f.dropReply), chance(f.duplicate)
+		if err := sleep(ctx, randomDelay(f.maxDelay)); err != nil {
+			return nil, err
+		}
+	}
+	if dropRequest {
+		return nil, lost(ctx)
+	}
+	reply, err := n.handle(from, to, handle)
+	if errors.Is(err, errCut) {
+		return nil, lost(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if duplicate {
+		n.late.Add(1)
+		go func() {
+			defer n.late.Done()
+			time.Sleep(randomDelay(f.maxDelay))
+			n.handle(from, to, handle) // its answer goes nowhere
+		}()
+	}
+	if dropReply {
+		return nil, lost(ctx)
+	}
+	return reply, nil
+}
+
+// lost waits for a message that will never be answered: until ctx ends.
+func lost(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (n *network) handle(from, to string, handle func(*Node) any) (any, error) {
+	m, err := n.target(from, to)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.down {
+		return nil, errUnreachable
+	}
+	return handle(m.node), nil
+}
+
+func chance(p float64) bool { return p > 0 && rand.Float64() < p }
+
+func randomDelay(max time.Duration) time.Duration {
+	if max <= 0 {
+		return 0
+	}
+	return rand.N(max)
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // endpoint is the Transport that one node uses to reach the others.
@@ -158,45 +298,36 @@ type endpoint struct {
 }
 
 func (e endpoint) RequestVote(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error) {
-	if err := ctx.Err(); err != nil {
-		return RequestVoteReply{}, err
-	}
-	node, err := e.net.target(e.from, peer)
+	reply, err := e.net.deliver(ctx, e.from, peer, func(n *Node) any { return n.HandleRequestVote(args) })
 	if err != nil {
 		return RequestVoteReply{}, err
 	}
-	return node.HandleRequestVote(args), nil
+	return reply.(RequestVoteReply), nil
 }
 
 func (e endpoint) AppendEntries(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
-	if err := ctx.Err(); err != nil {
-		return AppendEntriesReply{}, err
-	}
-	node, err := e.net.target(e.from, peer)
+	reply, err := e.net.deliver(ctx, e.from, peer, func(n *Node) any { return n.HandleAppendEntries(args) })
 	if err != nil {
 		return AppendEntriesReply{}, err
 	}
-	return node.HandleAppendEntries(args), nil
+	return reply.(AppendEntriesReply), nil
 }
 
 func (e endpoint) InstallSnapshot(ctx context.Context, peer string, args InstallSnapshotArgs) (InstallSnapshotReply, error) {
-	if err := ctx.Err(); err != nil {
-		return InstallSnapshotReply{}, err
-	}
-	node, err := e.net.target(e.from, peer)
+	reply, err := e.net.deliver(ctx, e.from, peer, func(n *Node) any { return n.HandleInstallSnapshot(args) })
 	if err != nil {
 		return InstallSnapshotReply{}, err
 	}
-	return node.HandleInstallSnapshot(args), nil
+	return reply.(InstallSnapshotReply), nil
 }
 
 // cluster is a set of nodes on one in-memory network.
 type cluster struct {
 	ids               []string
 	snapshotThreshold int
+	history           *history // if set, every state machine checks what it applies against it
 	net               *network
 	storage           map[string]*memStorage
-	apps              map[string]*recorder // each node's state machine, new at every restart
 }
 
 func newCluster(t *testing.T, ids ...string) *cluster {
@@ -206,22 +337,24 @@ func newCluster(t *testing.T, ids ...string) *cluster {
 // newSnapshottingCluster returns a cluster whose nodes take a snapshot
 // every threshold entries.
 func newSnapshottingCluster(t *testing.T, threshold int, ids ...string) *cluster {
-	c := &cluster{
-		ids:               ids,
-		snapshotThreshold: threshold,
-		net:               &network{nodes: map[string]*Node{}, cut: map[[2]string]bool{}},
-		storage:           map[string]*memStorage{},
-		apps:              map[string]*recorder{},
-	}
-	for _, id := range ids {
+	return startCluster(t, &cluster{ids: ids, snapshotThreshold: threshold})
+}
+
+// startCluster creates c's nodes, without starting them.
+func startCluster(t *testing.T, c *cluster) *cluster {
+	c.net = &network{members: map[string]*member{}, cut: map[[2]string]bool{}}
+	c.storage = map[string]*memStorage{}
+	for _, id := range c.ids {
 		c.storage[id] = &memStorage{}
-		c.net.nodes[id] = c.newNode(id)
+		c.net.members[id] = c.newMember(id)
 	}
 	t.Cleanup(c.stopAll)
 	return c
 }
 
-func (c *cluster) newNode(id string) *Node {
+// newMember creates node id from its saved State, with a new, empty state
+// machine: memory is lost in a crash, only storage stays.
+func (c *cluster) newMember(id string) *member {
 	cfg := testTiming
 	cfg.ID = id
 	cfg.SnapshotThreshold = c.snapshotThreshold
@@ -230,8 +363,9 @@ func (c *cluster) newNode(id string) *Node {
 			cfg.Peers = append(cfg.Peers, other)
 		}
 	}
-	c.apps[id] = &recorder{} // memory is lost in a crash; only storage stays
-	return mustNode(NewNode(cfg, endpoint{c.net, id}, c.storage[id], c.storage[id].saved(), c.apps[id]))
+	app := &recorder{history: c.history}
+	node := mustNode(NewNode(cfg, endpoint{c.net, id}, c.storage[id], c.storage[id].saved(), app))
+	return &member{node: node, app: app}
 }
 
 func mustNode(n *Node, err error) *Node {
@@ -241,10 +375,25 @@ func mustNode(n *Node, err error) *Node {
 	return n
 }
 
+// node returns the running node id, or nil if it is down.
 func (c *cluster) node(id string) *Node {
+	n, _ := c.member(id)
+	return n
+}
+
+// app returns the state machine of the running node id, or nil if it is down.
+func (c *cluster) app(id string) *recorder {
+	_, app := c.member(id)
+	return app
+}
+
+func (c *cluster) member(id string) (*Node, *recorder) {
 	c.net.mu.Lock()
 	defer c.net.mu.Unlock()
-	return c.net.nodes[id]
+	if m, ok := c.net.members[id]; ok {
+		return m.node, m.app
+	}
+	return nil, nil
 }
 
 func (c *cluster) nodes(ids ...string) []*Node {
@@ -264,31 +413,35 @@ func (c *cluster) start() {
 // crash stops a node and takes it off the network. Its saved State stays.
 func (c *cluster) crash(id string) {
 	c.net.mu.Lock()
-	n := c.net.nodes[id]
-	delete(c.net.nodes, id)
+	m := c.net.members[id]
+	delete(c.net.members, id)
 	c.net.mu.Unlock()
-	n.Stop()
+	m.mu.Lock()
+	m.down = true // no message reaches it from now on
+	m.mu.Unlock()
+	m.node.Stop()
 }
 
 // restart brings a crashed node back from its saved State.
 func (c *cluster) restart(id string) {
-	n := c.newNode(id)
+	m := c.newMember(id)
 	c.net.mu.Lock()
-	c.net.nodes[id] = n
+	c.net.members[id] = m
 	c.net.mu.Unlock()
-	n.Start()
+	m.node.Start()
 }
 
 func (c *cluster) stopAll() {
 	c.net.mu.Lock()
-	var ns []*Node
-	for _, n := range c.net.nodes {
-		ns = append(ns, n)
+	var ids []string
+	for id := range c.net.members {
+		ids = append(ids, id)
 	}
 	c.net.mu.Unlock()
-	for _, n := range ns {
-		n.Stop()
+	for _, id := range ids {
+		c.crash(id)
 	}
+	c.net.late.Wait()
 }
 
 // propose sends command to the leader agreed on by the nodes ids and waits
@@ -314,7 +467,7 @@ func (c *cluster) waitApplied(t *testing.T, want []string, ids ...string) {
 	for {
 		done := true
 		for _, id := range ids {
-			got := c.apps[id].list()
+			got := c.app(id).list()
 			if len(got) > len(want) || !slices.Equal(got, want[:len(got)]) {
 				t.Fatalf("%s applied %v, which does not match %v", id, got, want)
 			}
@@ -325,7 +478,7 @@ func (c *cluster) waitApplied(t *testing.T, want []string, ids ...string) {
 		}
 		if time.Now().After(deadline) {
 			for _, id := range ids {
-				t.Logf("%s applied %v", id, c.apps[id].list())
+				t.Logf("%s applied %v", id, c.app(id).list())
 			}
 			t.Fatalf("not every node applied %v after 5s", want)
 		}
@@ -393,7 +546,9 @@ func agreedLeader(statuses []Status) (Status, bool) {
 func TestNetworkPartition(t *testing.T) {
 	c := newCluster(t, "n1", "n2", "n3") // not started: just the network
 	send := func(from, to string) error {
-		_, err := c.node(from).transport.RequestVote(context.Background(), to, RequestVoteArgs{CandidateID: from})
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err := c.node(from).transport.RequestVote(ctx, to, RequestVoteArgs{CandidateID: from})
 		return err
 	}
 
@@ -401,11 +556,12 @@ func TestNetworkPartition(t *testing.T) {
 		t.Fatalf("before partition: %v", err)
 	}
 	c.net.partition("n1")
-	if err := send("n1", "n2"); !errors.Is(err, errUnreachable) {
-		t.Fatalf("n1 -> n2 across partition: got %v, want errUnreachable", err)
+	// A message across the partition is lost: the sender gets no answer.
+	if err := send("n1", "n2"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("n1 -> n2 across partition: got %v, want a timeout", err)
 	}
-	if err := send("n3", "n1"); !errors.Is(err, errUnreachable) {
-		t.Fatalf("n3 -> n1 across partition: got %v, want errUnreachable", err)
+	if err := send("n3", "n1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("n3 -> n1 across partition: got %v, want a timeout", err)
 	}
 	if err := send("n2", "n3"); err != nil {
 		t.Fatalf("n2 -> n3 on the same side: %v", err)
@@ -712,7 +868,7 @@ func TestFollowerCatchesUpFromSnapshot(t *testing.T) {
 
 	c.restart(behind)
 	c.waitApplied(t, want, c.ids...)
-	if c.apps[behind].restored() == 0 {
+	if c.app(behind).restored() == 0 {
 		t.Fatalf("%s caught up without installing a snapshot", behind)
 	}
 	c.propose(t, c.ids, `"after"`) // and it keeps up from there
@@ -733,7 +889,7 @@ func TestRestartFromSnapshot(t *testing.T) {
 	}
 	for _, id := range c.ids {
 		c.restart(id) // restores its snapshot, then applies the entries after it
-		if c.apps[id].restored() != 1 {
+		if c.app(id).restored() != 1 {
 			t.Fatalf("%s did not start from its snapshot", id)
 		}
 	}

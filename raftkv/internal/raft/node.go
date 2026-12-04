@@ -91,10 +91,6 @@ const (
 	maxBytesPerMessage   = 1 << 20 // a message always carries at least one entry
 )
 
-// snapshotTimeout is how long the leader waits for a follower to receive
-// and install a snapshot, which can be large.
-const snapshotTimeout = 30 * time.Second
-
 // Node is one member of a Raft cluster. Its methods are safe for concurrent use.
 type Node struct {
 	mu        sync.Mutex
@@ -141,6 +137,11 @@ type Node struct {
 	stopOnce sync.Once
 	stopped  bool
 	wg       sync.WaitGroup // the timer loop and every message in flight
+
+	// Every message this node sends uses a context derived from ctx, which
+	// Stop cancels, so Stop never waits for a slow or lost message.
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // waiter is a Propose call waiting for its entry to be applied.
@@ -167,7 +168,10 @@ func NewNode(cfg Config, t Transport, s Storage, saved State, sm StateMachine) (
 			return nil, fmt.Errorf("raft: restoring the saved snapshot: %w", err)
 		}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Node{
+		ctx:         ctx,
+		cancel:      cancel,
 		cfg:         cfg,
 		transport:   t,
 		storage:     s,
@@ -198,9 +202,8 @@ func (n *Node) Start() {
 	go n.run()
 }
 
-// Stop ends the timer, fails every Propose still waiting, makes the node
-// ignore replies still on their way, and waits for the messages in flight
-// to finish.
+// Stop ends the timer, fails every Propose still waiting, gives up on the
+// messages in flight and waits for them to finish.
 func (n *Node) Stop() {
 	n.stopOnce.Do(func() {
 		n.mu.Lock()
@@ -209,6 +212,7 @@ func (n *Node) Stop() {
 		n.notify()
 		n.mu.Unlock()
 		close(n.stop)
+		n.cancel()
 	})
 	n.wg.Wait()
 }
@@ -413,7 +417,7 @@ func (n *Node) startElection() {
 		n.wg.Add(1)
 		go func() {
 			defer n.wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), n.cfg.ElectionTimeoutMin)
+			ctx, cancel := context.WithTimeout(n.ctx, n.cfg.ElectionTimeoutMin)
 			defer cancel()
 			reply, err := n.transport.RequestVote(ctx, peer, args)
 			if err != nil {
@@ -520,7 +524,7 @@ func (n *Node) sendTo(peer string) {
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), n.cfg.ElectionTimeoutMin)
+		ctx, cancel := context.WithTimeout(n.ctx, n.cfg.ElectionTimeoutMin)
 		defer cancel()
 		reply, err := n.transport.AppendEntries(ctx, peer, args)
 		if err != nil {
@@ -541,7 +545,8 @@ func (n *Node) sendTo(peer string) {
 
 // sendSnapshot sends peer this node's latest snapshot. Caller holds n.mu.
 func (n *Node) sendSnapshot(peer string) {
-	n.snapshotBusy[peer] = time.Now().Add(snapshotTimeout)
+	timeout := n.snapshotTimeout(len(n.snapshot.Data))
+	n.snapshotBusy[peer] = time.Now().Add(timeout)
 	// The snapshot's data is never changed, only replaced, so it can be
 	// sent after n.mu is released without a copy.
 	args := InstallSnapshotArgs{Term: n.currentTerm, LeaderID: n.cfg.ID, Snapshot: n.snapshot}
@@ -549,7 +554,7 @@ func (n *Node) sendSnapshot(peer string) {
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), snapshotTimeout)
+		ctx, cancel := context.WithTimeout(n.ctx, timeout)
 		defer cancel()
 		reply, err := n.transport.InstallSnapshot(ctx, peer, args)
 		n.mu.Lock()
@@ -583,6 +588,16 @@ func (n *Node) sendSnapshot(peer string) {
 			n.sendTo(peer) // the entries after the snapshot
 		}
 	}()
+}
+
+// snapshotTimeout is how long the leader waits for a follower to answer a
+// snapshot of size bytes: ten election timeouts for the follower to install
+// it, plus a second per megabyte to send it. With no answer by then, the
+// snapshot or the answer was most likely lost, and a newer snapshot is sent
+// instead. Until then, nothing more can be sent to that follower: the
+// entries it needs are gone from the log, so the wait must not be long.
+func (n *Node) snapshotTimeout(size int) time.Duration {
+	return 10*n.cfg.ElectionTimeoutMax + time.Duration(size)*time.Second/(1<<20)
 }
 
 // ack records that peer answered a message from round in the current term.

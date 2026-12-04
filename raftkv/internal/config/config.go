@@ -13,6 +13,7 @@ import (
 
 type Config struct {
 	NodeID  string
+	Host    string // the address to listen on: empty means every interface
 	Port    string
 	Peers   []Peer // the other nodes
 	DataDir string // where this node keeps its write-ahead log
@@ -62,6 +63,7 @@ func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 func Load() (Config, error) {
 	cfg := Config{
 		NodeID: env("NODE_ID", "node1"),
+		Host:   os.Getenv("HOST"),
 		Port:   env("PORT", "3001"),
 	}
 	cfg.DataDir = env("DATA_DIR", filepath.Join("data", cfg.NodeID))

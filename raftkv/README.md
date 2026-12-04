@@ -169,6 +169,58 @@ To watch it, start the three nodes with `SNAPSHOT_THRESHOLD=5` in front of each 
 dozen keys, and look at `data/node1/raft.log`. Then stop one follower, write 20 more keys, and
 start it again: the leader logs `installed a snapshot up to index ...` for it.
 
+## Testing under failures
+Two tests attack a cluster with random failures while clients keep writing and reading, then
+check that it kept Raft's promises.
+
+**`internal/raft/chaos_test.go`** runs clusters of 3 and of 5 nodes in one process, on a
+simulated network. Every 50 to 300ms it does one of these:
+- crashes a node: its memory is lost, only what it saved stays;
+- restarts a crashed node;
+- splits the cluster into two groups that cannot reach each other;
+- cuts one link in one direction only;
+- heals the network, and half the time makes it flaky.
+
+A flaky network loses 10% of messages and 10% of replies: in the second case the node acted on
+the message, but the sender never hears back. It also delivers 10% of messages a second time,
+later, and delays every message by up to 20ms, so messages arrive out of order. Three clients
+keep proposing writes, and two keep reading with ReadIndex.
+
+**`cmd/server/crash_test.go`** runs three real server processes, which talk over HTTP through
+proxies the test controls. It does one of these every 100 to 600ms:
+- kills a node with SIGKILL, so it gets no chance to clean up;
+- restarts a node;
+- cuts one node off from the other two;
+- cuts one link in one direction;
+- makes a link lose its replies;
+- heals the network.
+
+Clients send writes and reads over HTTP to random nodes.
+
+At the end, both tests bring every node back, wait for the cluster to recover, and check that:
+- no two nodes were ever leader in the same term;
+- every node applied the same writes in the same order;
+- every confirmed write is on every node, at the position `Propose` reported (in-process test);
+- a write whose client never heard back is on every node or on none, and no write is applied twice;
+- every read that answered saw every write confirmed before the read began;
+- no node crashed on its own, panicked or had a data race (real processes, under `-race`).
+
+They run as part of `go test ./...`, for 2 seconds per cluster size and 5 seconds respectively.
+To watch one, or run it for longer:
+
+    go test ./internal/raft -run RandomFaults -v
+    CHAOS_TIME=1m go test -race ./cmd/server -run Crashes -v
+
+`CHAOS_SEED`, which the in-process test prints, repeats its schedule of faults (thread timing
+still varies). `-short` shortens the in-process test and skips the one with real processes.
+
+**What they found.** A follower could stay stuck for 30 seconds after the network was healthy
+again. The leader had dropped the entries that follower needed, so it had to send a snapshot.
+When the snapshot or its answer was lost, the leader waited 30 seconds for an answer, and could
+send that follower nothing else meanwhile. Now the wait depends on the snapshot's size: ten
+election timeouts plus a second per megabyte, so 3 seconds for a small store with the default
+settings. Also, `Stop` now gives up on messages still on their way instead of waiting for them.
+
 ## Run three nodes with Docker
     docker compose up --build
 
@@ -180,6 +232,7 @@ Environment variables, all optional:
 | Variable | Default | Meaning |
 |---|---|---|
 | `NODE_ID` | `node1` | Name of this node |
+| `HOST` | every interface | Address to listen on; `127.0.0.1` accepts connections from this machine only |
 | `PORT` | `3001` | HTTP port |
 | `PEERS` | none | The other nodes as `NODE_ID=URL`, comma-separated, e.g. `node2=http://node2:3000,node3=http://node3:3000` |
 | `DATA_DIR` | `data/<NODE_ID>` | Folder for `raft.log` |
@@ -188,7 +241,8 @@ Environment variables, all optional:
 | `SNAPSHOT_THRESHOLD` | `1000` | Take a snapshot after this many new entries; `0` turns snapshots off |
 
 ## Layout
-    cmd/server/        wiring: config -> raft.log -> Raft node -> HTTP API
+    cmd/server/        wiring: config -> raft.log -> Raft node -> HTTP API; crash_test.go runs
+                       three real server processes and kills them
     internal/config/   settings from environment variables
     internal/server/   HTTP API; passes requests on to the leader; Replicated turns writes into
                        Raft commands and checks reads with ReadIndex; StateMachine connects the
@@ -196,7 +250,8 @@ Environment variables, all optional:
     internal/store/    key-value state machine: Apply one command, Get a value, Snapshot and
                        Restore the whole map
     internal/raft/     consensus: leader election, log replication, commit, ReadIndex,
-                       snapshots, storage, HTTP transport
+                       snapshots, storage, HTTP transport; chaos_test.go runs clusters
+                       through random failures
     internal/wal/      JSON-lines file: append with fsync per batch, replay on startup, rewrite
                        atomically
 
@@ -212,4 +267,6 @@ A write flows `server (passed on to the leader if needed) -> raft.Node.Propose -
 - [x] Followers pass requests on to the leader, so clients can use any node
 - [x] Up-to-date reads (Raft section 8, ReadIndex), plus `?stale=true` for fast local reads
 - [x] Snapshots and log trimming (Raft section 7), with `install-snapshot` for followers that fall behind
-- [ ] Crash testing and benchmarks
+- [x] Crash testing: random crashes, restarts and network failures, in one process and with real
+      server processes
+- [ ] Benchmarks

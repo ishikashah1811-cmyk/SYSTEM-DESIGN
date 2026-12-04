@@ -12,7 +12,7 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.NodeID != "node1" || cfg.Port != "3001" || cfg.Peers != nil {
+	if cfg.NodeID != "node1" || cfg.Host != "" || cfg.Port != "3001" || cfg.Peers != nil {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 	if cfg.SnapshotThreshold != 1000 {
@@ -25,6 +25,7 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadFromEnv(t *testing.T) {
 	t.Setenv("NODE_ID", "node2")
+	t.Setenv("HOST", "127.0.0.1")
 	t.Setenv("PEERS", "node1=http://node1:3000, node3 = http://node3:3000/,")
 	t.Setenv("DATA_DIR", "/data")
 	t.Setenv("ELECTION_TIMEOUT_MIN", "1s")
@@ -35,7 +36,7 @@ func TestLoadFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.NodeID != "node2" || cfg.DataDir != "/data" {
+	if cfg.NodeID != "node2" || cfg.Host != "127.0.0.1" || cfg.DataDir != "/data" {
 		t.Fatalf("env not applied: %+v", cfg)
 	}
 	want := []Peer{{ID: "node1", URL: "http://node1:3000"}, {ID: "node3", URL: "http://node3:3000"}}
