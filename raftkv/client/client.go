@@ -86,9 +86,21 @@ func New(nodes ...string) *Client {
 	return &Client{
 		nodes: append([]string(nil), nodes...),
 		id:    hex.EncodeToString(b),
-		http:  &http.Client{},
+		http:  &http.Client{Transport: transport},
 	}
 }
+
+// transport is shared by every Client, so that many Clients, such as one
+// per goroutine, reuse the same connections. Go's default keeps only 2 idle
+// connections per node: with more requests at once, it opens a new
+// connection for most of them and closes it afterwards, which is slow and
+// can use up the machine's ports.
+var transport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 0 // no limit in total, only per node
+	t.MaxIdleConnsPerHost = 256
+	return t
+}()
 
 // ID returns the ID the Client sends with its writes.
 func (c *Client) ID() string { return c.id }

@@ -39,7 +39,14 @@ var _ Transport = (*HTTPTransport)(nil)
 // context ends. Connections to peers are kept open and reused between
 // calls.
 func NewHTTPTransport(timeout time.Duration) *HTTPTransport {
-	return &HTTPTransport{client: &http.Client{}, timeout: timeout}
+	// Go's default transport keeps only 2 idle connections per peer: with
+	// more messages on their way to a peer at once, it opens a new
+	// connection for each of the others and closes it afterwards, which is
+	// slow and can use up the machine's ports.
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 0 // no limit in total, only per peer
+	t.MaxIdleConnsPerHost = 256
+	return &HTTPTransport{client: &http.Client{Transport: t}, timeout: timeout}
 }
 
 func (t *HTTPTransport) RequestVote(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error) {

@@ -127,14 +127,28 @@ func New(b Backend, peers map[string]string) http.Handler {
 	a := &api{
 		backend: b,
 		peers:   peers,
-		// Long enough for the leader to give up on the request and say so.
-		client: &http.Client{Timeout: requestTimeout + time.Second},
+		client: &http.Client{
+			// Long enough for the leader to give up on the request and say so.
+			Timeout:   requestTimeout + time.Second,
+			Transport: keepAlive(),
+		},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /kv/{key}", a.get)
 	mux.HandleFunc("PUT /kv/{key}", a.put)
 	mux.HandleFunc("DELETE /kv/{key}", a.delete)
 	return mux
+}
+
+// keepAlive returns a transport that keeps up to 256 connections to the
+// leader open for reuse. Go's default keeps only 2: with more requests at
+// once, it opens a new connection for most of them and closes it
+// afterwards, which is slow and can use up the machine's ports.
+func keepAlive() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 0 // no limit in total, only per peer
+	t.MaxIdleConnsPerHost = 256
+	return t
 }
 
 // get answers with the latest value, from the leader. With ?stale=true it

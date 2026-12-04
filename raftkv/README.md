@@ -151,10 +151,12 @@ know. So before every read the leader (Raft paper, section 8, "ReadIndex"):
 
 1. Makes sure it knows what is committed: its first entry of the term, the empty entry it adds
    when elected, must be committed.
-2. Notes its commit index, then sends a round of `append-entries` to the followers and waits
-   until a majority (counting itself) answer in its term. That proves no newer leader existed
-   when the read started, because a newer leader needs a majority's votes and a node that
-   voted for one would answer with the newer term.
+2. Notes its commit index, then waits until a majority (counting itself) answer a round of
+   `append-entries` that began after the read did, in its term. That proves no newer leader
+   existed when the read started, because a newer leader needs a majority's votes and a node
+   that voted for one would answer with the newer term. Reads that arrive while a round is on
+   its way share the next one, so the leader sends one round at a time however many reads
+   there are.
 3. Answers from its copy, which already holds everything up to that commit index.
 
 A cut-off leader never gets step 2's answers, so after 5 seconds it replies
@@ -171,8 +173,11 @@ Nodes talk to each other with the two Raft messages, each a JSON POST over HTTP:
 | `/raft/append-entries` | the leader | "add these log entries", or with none, "I am still the leader" |
 | `/raft/install-snapshot` | the leader | "the entries you need are gone: here is my snapshot instead" |
 
-The leader sends `append-entries` every 50ms, and right away when there is a new write. A node
-that hears nothing from a leader for 150-300ms starts an election with `request-vote`. A node
+The leader sends `append-entries` every 50ms, and right away when there is a new write. Only one
+message with entries is on its way to each follower at a time: entries written meanwhile wait
+for its answer, then go out together in the next message. The 50ms heartbeats are not held
+back. A node that hears nothing from a leader for 150-300ms starts an election with
+`request-vote`. A node
 only votes for a candidate whose log is at least as up to date as its own, so the winner always
 has every committed write.
 
@@ -277,6 +282,110 @@ out of 1,247 to 2,036 writes. In each run, 3 to 9 retries found their write alre
 first try had gone through and only its answer was lost); without write numbers, each of those
 would have been applied twice.
 
+## Benchmarks
+`cmd/bench` starts three real server processes on this machine, with the default settings, and
+measures them:
+
+    go run ./cmd/bench
+    go run ./cmd/bench -duration 10s -clients 1,8,64 -failovers 10
+
+Each client sends one request after another, as fast as the answers come back, and each test
+runs with 1, 4, 16 and 64 clients at once. Writes use the Go client. Values are 100 bytes, and
+each request picks one of 10,000 keys at random. Last, it kills the leader with SIGKILL five
+times while 4 clients write, and times how long the cluster takes to recover. The three nodes
+share one machine's CPUs and disk, so the numbers describe the code, not a cluster of separate
+machines.
+
+On a 4-CPU Linux cloud machine, where an fsync takes about 0.4ms (p50, p95 and so on: the time
+within which 50%, 95% of requests finished):
+
+    Writes sent to the leader
+      clients   per sec       p50       p95       p99       max
+            1       560    1.67ms    2.37ms    3.70ms    29.5ms
+            4     1,247    2.92ms    4.36ms    7.15ms    37.1ms
+           16     1,668    8.57ms    13.0ms    46.0ms    53.4ms
+           64     1,899    31.4ms    58.5ms    71.3ms    85.7ms
+
+    Writes sent to a follower, which passes them on to the leader
+      clients   per sec       p50       p95       p99       max
+            1       465    1.99ms    2.94ms    4.60ms    28.3ms
+            4     1,094    3.33ms    5.06ms    8.41ms    36.6ms
+           16     1,524    9.51ms    19.1ms    32.7ms    43.8ms
+           64     1,652    37.3ms    60.5ms    76.0ms     119ms
+
+    Reads from the leader, up to date (it confirms it still leads first)
+      clients   per sec       p50       p95       p99       max
+            1     2,609    0.36ms    0.56ms    0.75ms    6.21ms
+            4     6,935    0.52ms    0.96ms    1.80ms    8.91ms
+           16    18,621    0.73ms    1.77ms    3.25ms    14.8ms
+           64    28,866    1.85ms    5.17ms    7.18ms    17.6ms
+
+    Reads from a follower's own copy (?stale=true), may be slightly behind
+      clients   per sec       p50       p95       p99       max
+            1     6,073    0.15ms    0.26ms    0.36ms    5.89ms
+            4    23,655    0.14ms    0.33ms    0.65ms    4.94ms
+           16    46,736    0.22ms    0.93ms    2.62ms    15.6ms
+           64    49,674    0.86ms    4.40ms    7.04ms    20.0ms
+
+    Killing the leader (SIGKILL) while 4 clients write, 5 times
+      round   killed new leader in writes resume in  slowest write  failed
+          1    node2         290ms           326ms          330ms       0
+          2    node3         263ms           320ms          323ms       0
+          3    node2         166ms           323ms          328ms       0
+          4    node1         203ms           324ms          328ms       0
+          5    node3         186ms           322ms          323ms       0
+
+A second run gave throughput within about 13% of these. What they show:
+- **A write waits for two fsyncs, one after the other**: the leader saves the entry, then a
+  follower does. With one client, a write takes 1.7ms.
+- **Writes level off near 1,900 per second.** The leader saves each new entry with its own fsync
+  while holding the node's lock, so at 0.4ms each it cannot save many more. Followers already
+  save each batch the leader sends with one fsync; saving the leader's entries in batches too
+  (group commit) is the next step for write throughput.
+- **Up-to-date reads need no fsync**, only a round of heartbeats, shared by every read that
+  arrives meanwhile.
+- **Stale reads** are answered from memory by any node, about 50,000 a second: the CPU is the
+  limit, with the benchmark's own clients on the same machine.
+- **Failover.** The followers notice the leader is gone when their election timeout (150-300ms)
+  runs out; a new leader was elected 166-290ms after the kill. Writes resumed about 320ms after
+  it: the client waits 10, 20, 40, 80, then 160ms between tries, so its first try after the
+  election comes at about 310ms. No write failed: each was retried until the new leader
+  confirmed it.
+
+**What the benchmark found.** The first run showed writes getting slower as clients were added:
+556 a second with one client, 389 with 64. Three fixes followed. The same benchmark, run on the
+code before and after them, one run after the other:
+
+| | Before | After |
+|---|---|---|
+| Writes per second, 16 clients | 306 | 1,668 |
+| Writes per second, 64 clients | 389 | 1,899 |
+| Write time with 64 clients, p50 / p99 | 168ms / 289ms | 31.4ms / 71.3ms |
+| Up-to-date reads per second, 64 clients | 7,366 | 28,866 |
+| Writing all 10,000 keys once, 32 clients | 33.3s | 5.6s |
+
+1. **Entries were sent over and over.** The leader sent `append-entries` for every new write,
+   and each message carries every entry the follower has not yet confirmed. With many writes at
+   once, the messages overlapped: with 16 clients, a follower received about 5,000 messages a
+   second, holding 45,000 to 85,000 entries, for about 300 writes. Now one message with entries
+   is on its way to each follower at a time, and the entries written meanwhile go out together
+   in the next one. Heartbeats are not held back, so one slow message cannot make a follower
+   start an election. In a test that proposes 1,000 entries from 50 goroutines, the leader now
+   sends 2,000 entries to its two followers; before, it sent 85,000 to 101,000.
+2. **Every up-to-date read sent its own round of heartbeats.** Now reads share rounds: in a test,
+   100 reads at once send 2 to 5 messages instead of 200.
+3. **Connections were opened and closed for most requests.** Go's HTTP client keeps only 2 idle
+   connections per server: with more requests at once, it opens a new connection for each of
+   the others and closes it afterwards. Under load that was about 10,000 new connections a
+   second, which left up to 51,000 sockets in TIME_WAIT, more than the 28,000 ports Linux uses
+   for outgoing connections. (Windows has fewer and holds each one longer.) The Go client, the
+   nodes' Raft messages, and the requests followers pass on to the leader now keep up to 256
+   connections per server open for reuse; over a whole benchmark run, at most 483 sockets were
+   in TIME_WAIT.
+
+`internal/raft/flow_test.go` checks that the first two stay fixed, and that a leader sends only
+heartbeats once a follower has caught up from a snapshot.
+
 ## Run three nodes with Docker
     docker compose up --build
 
@@ -297,8 +406,10 @@ Environment variables, all optional:
 | `SNAPSHOT_THRESHOLD` | `1000` | Take a snapshot after this many new entries; `0` turns snapshots off |
 
 ## Layout
-    cmd/server/        wiring: config -> raft.log -> Raft node -> HTTP API; crash_test.go runs
-                       three real server processes and kills them
+    cmd/server/        runs one node; crash_test.go runs three real server processes and kills
+                       them
+    cmd/bench/         benchmark: starts three server processes and measures them
+    internal/app/      wiring: config -> raft.log -> Raft node -> HTTP API
     internal/config/   settings from environment variables
     internal/server/   HTTP API; passes requests on to the leader; Replicated turns writes into
                        Raft commands and checks reads with ReadIndex; StateMachine connects the
@@ -329,4 +440,5 @@ A write flows `server (passed on to the leader if needed) -> raft.Node.Propose -
       server processes
 - [x] Safe retries: numbered writes are applied once however often they are retried (Raft
       dissertation section 6.3), and a Go client that retries on other nodes
-- [ ] Benchmarks
+- [x] Benchmarks (`cmd/bench`), and the three fixes they led to: one message with entries at a
+      time per follower, reads sharing heartbeat rounds, and connections kept open for reuse

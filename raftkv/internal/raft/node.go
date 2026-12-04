@@ -123,11 +123,26 @@ type Node struct {
 	// is on its way or the last one failed.
 	snapshotBusy map[string]time.Time
 
+	// At most one AppendEntries with entries is on its way to each peer.
+	// While it is, new entries wait, and go out together in one message
+	// once it is answered. Sending each new entry at once instead, while
+	// earlier ones are still on their way, sends the same entries over and
+	// over under load, since every message carries all that the peer has
+	// not yet confirmed.
+	inFlight map[string]int  // per peer: the number of the message with entries on its way
+	sendNext map[string]bool // per peer: new entries are waiting for that message to be answered
+	messages int             // numbers the messages with entries
+
 	// Every round of AppendEntries the leader sends gets a number. A peer
 	// that answers a message from round r in the leader's term still
 	// accepted this node as leader after round r began.
 	round      int
 	ackedRound map[string]int // per peer: latest round it answered
+	// A read waits for a round that begins after it does. Reads that
+	// arrive while a round is on its way share the next one, which starts
+	// once a majority has answered: one round at a time, however many
+	// reads there are.
+	readWaiting bool
 
 	// changed is closed, and replaced, whenever something a waiting
 	// ReadIndex checks may have changed.
@@ -262,7 +277,7 @@ func (n *Node) Propose(ctx context.Context, command json.RawMessage) (any, error
 	w := &waiter{term: n.currentTerm, done: make(chan proposeResult, 1)}
 	n.waiters[index] = w
 	n.advanceCommit() // a cluster of one commits straight away
-	n.sendAppendEntries()
+	n.replicate()
 	n.mu.Unlock()
 
 	select {
@@ -311,10 +326,9 @@ func (n *Node) ReadIndex(ctx context.Context) error {
 	}
 	readIndex := n.commitIndex
 
-	// 2. Confirm this node is still the leader: send a new round of
-	// AppendEntries and wait for a majority to answer it in this term.
-	n.sendAppendEntries()
-	round := n.round
+	// 2. Confirm this node is still the leader: wait for a majority to
+	// answer a round of AppendEntries that began after this read did.
+	round := n.readRound()
 	if err := n.waitAsLeader(ctx, term, func() bool { return n.acked(round) }); err != nil {
 		return err
 	}
@@ -322,6 +336,19 @@ func (n *Node) ReadIndex(ctx context.Context) error {
 	// 3. Wait until everything up to readIndex is applied. (The leader
 	// applies each entry as soon as it commits, so this returns at once.)
 	return n.waitAsLeader(ctx, term, func() bool { return n.lastApplied >= readIndex })
+}
+
+// readRound returns the number of a round of AppendEntries that begins
+// after now. If a majority has answered the latest round, it starts a new
+// one at once. Otherwise it returns the next round, which ack starts as
+// soon as a majority answers the one on its way. Caller holds n.mu.
+func (n *Node) readRound() int {
+	if n.acked(n.round) {
+		n.sendAppendEntries()
+		return n.round
+	}
+	n.readWaiting = true
+	return n.round + 1
 }
 
 // acked reports whether a majority, counting this node, has answered round
@@ -448,6 +475,9 @@ func (n *Node) becomeLeader(votes int) {
 	n.matchIndex = make(map[string]int)
 	n.ackedRound = make(map[string]int)
 	n.snapshotBusy = make(map[string]time.Time)
+	n.readWaiting = false
+	n.inFlight = make(map[string]int)
+	n.sendNext = make(map[string]bool)
 	for _, peer := range n.cfg.Peers {
 		n.nextIndex[peer] = n.lastIndex() + 1 // assume the peer is up to date until it says no
 		n.matchIndex[peer] = 0
@@ -478,14 +508,36 @@ func (n *Node) sendAppendEntries() {
 	n.lastHeartbeat = time.Now()
 	n.round++
 	for _, peer := range n.cfg.Peers {
-		n.sendTo(peer)
+		n.sendTo(peer, true)
+	}
+}
+
+// replicate sends each peer the entries it is missing, except a peer that
+// a message with entries is already on its way to: it gets them once that
+// message is answered. Caller holds n.mu.
+func (n *Node) replicate() {
+	for _, peer := range n.cfg.Peers {
+		n.sendTo(peer, false)
 	}
 }
 
 // sendTo sends peer the entries from its nextIndex on, along with the
 // index and term of the entry just before them, which the peer must
-// already have. Caller holds n.mu.
-func (n *Node) sendTo(peer string) {
+// already have. If a message with entries is already on its way to peer,
+// the entries wait until it is answered; if now is true, peer gets a
+// message without entries in the meantime, which keeps it from starting
+// an election and shows whether it still accepts this node as leader.
+// Caller holds n.mu.
+func (n *Node) sendTo(peer string, now bool) {
+	busy := n.inFlight[peer] != 0
+	if busy && !now {
+		n.sendNext[peer] = true
+		return
+	}
+	if !busy {
+		// This message, or the snapshot, carries everything that waited.
+		delete(n.sendNext, peer)
+	}
 	next := n.nextIndex[peer]
 	var entries []LogEntry
 	if next <= n.snapshot.Index {
@@ -500,7 +552,7 @@ func (n *Node) sendTo(peer string) {
 		// the peer from starting an election. It will not match the peer's
 		// log yet, and that answer is ignored.
 		next = n.snapshot.Index + 1
-	} else {
+	} else if !busy {
 		missing := n.log[next-n.snapshot.Index-1:]
 		count, size := 0, 0
 		for count < len(missing) && count < maxEntriesPerMessage {
@@ -520,6 +572,12 @@ func (n *Node) sendTo(peer string) {
 		Entries:      entries,
 		LeaderCommit: n.commitIndex,
 	}
+	id := 0
+	if len(entries) > 0 {
+		n.messages++
+		id = n.messages
+		n.inFlight[peer] = id
+	}
 	term, round := n.currentTerm, n.round
 	n.wg.Add(1)
 	go func() {
@@ -527,11 +585,14 @@ func (n *Node) sendTo(peer string) {
 		ctx, cancel := context.WithTimeout(n.ctx, n.cfg.ElectionTimeoutMin)
 		defer cancel()
 		reply, err := n.transport.AppendEntries(ctx, peer, args)
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if id != 0 && n.inFlight[peer] == id {
+			delete(n.inFlight, peer)
+		}
 		if err != nil {
 			return // the next heartbeat tries again
 		}
-		n.mu.Lock()
-		defer n.mu.Unlock()
 		if n.stopped || n.seeTerm(reply.Term) {
 			return // a newer term means another leader took over
 		}
@@ -540,6 +601,9 @@ func (n *Node) sendTo(peer string) {
 		}
 		n.ack(peer, round)
 		n.handleAppendReply(peer, args, reply)
+		if n.sendNext[peer] {
+			n.sendTo(peer, false) // the entries that waited for this answer
+		}
 	}()
 }
 
@@ -585,7 +649,7 @@ func (n *Node) sendSnapshot(peer string) {
 		}
 		n.nextIndex[peer] = n.matchIndex[peer] + 1
 		if n.nextIndex[peer] <= n.lastIndex() {
-			n.sendTo(peer) // the entries after the snapshot
+			n.sendTo(peer, false) // the entries after the snapshot
 		}
 	}()
 }
@@ -607,6 +671,10 @@ func (n *Node) ack(peer string, round int) {
 	if round > n.ackedRound[peer] {
 		n.ackedRound[peer] = round
 		n.notify()
+		if n.readWaiting && n.acked(n.round) {
+			n.readWaiting = false
+			n.sendAppendEntries() // the round the waiting reads need
+		}
 	}
 }
 
@@ -621,7 +689,7 @@ func (n *Node) handleAppendReply(peer string, args AppendEntriesArgs, reply Appe
 		}
 		n.nextIndex[peer] = n.matchIndex[peer] + 1
 		if n.nextIndex[peer] <= n.lastIndex() {
-			n.sendTo(peer) // more to send: do not wait for the next heartbeat
+			n.sendTo(peer, false) // more to send: do not wait for the next heartbeat
 		}
 		return
 	}
@@ -632,7 +700,7 @@ func (n *Node) handleAppendReply(peer string, args AppendEntriesArgs, reply Appe
 		return
 	}
 	n.nextIndex[peer] = max(n.matchIndex[peer]+1, 1, min(reply.ConflictIndex, args.PrevLogIndex))
-	n.sendTo(peer)
+	n.sendTo(peer, false)
 }
 
 // advanceCommit commits the highest entry of the current term that a

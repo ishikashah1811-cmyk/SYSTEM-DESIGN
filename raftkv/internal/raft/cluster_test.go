@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -124,6 +125,9 @@ type network struct {
 	cut     map[[2]string]bool // {from, to} pairs that drop every message
 	faults  *faults            // nil: every message arrives at once, exactly once
 	late    sync.WaitGroup     // duplicate messages still on their way
+
+	// Counts of the AppendEntries sent, and of the entries in them.
+	appends, entries atomic.Int64
 }
 
 // member is a running node on the network, with its state machine.
@@ -306,6 +310,8 @@ func (e endpoint) RequestVote(ctx context.Context, peer string, args RequestVote
 }
 
 func (e endpoint) AppendEntries(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
+	e.net.appends.Add(1)
+	e.net.entries.Add(int64(len(args.Entries)))
 	reply, err := e.net.deliver(ctx, e.from, peer, func(n *Node) any { return n.HandleAppendEntries(args) })
 	if err != nil {
 		return AppendEntriesReply{}, err
