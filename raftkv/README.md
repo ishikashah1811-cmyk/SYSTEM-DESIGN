@@ -417,10 +417,11 @@ Over three runs, throughput varied by up to about 13%. What the numbers show:
   runs out, and a new leader is usually elected about 160-300ms after the kill. Writes then
   pause for about 320ms in all: a client waits 10, 20, 40, 80, then 160ms between tries, so its
   first try after the election comes at about 310ms. Sometimes the first election finds no
-  winner, such as when both remaining nodes ask for votes at the same moment; both wait another
-  election timeout, and writes pause for about 1.1s, as in round 4 above. That happened in 9
-  of 158 kills over several runs, about 6%. No write failed in any run: each was retried until
-  the new leader confirmed it.
+  winner, such as when both remaining nodes ask for votes at the same moment, and a second one
+  is needed: in 14 of 80 kills. Usually it still ends before the clients' next try. When it ends
+  later, the clients wait longer between tries, and writes pause for about 1.1s, as in round 4
+  above: 1 of 80 kills. No write failed in any run: each was retried until the new leader
+  confirmed it.
 
 **What the benchmark found.** On the code before these fixes, writes got slower as clients were
 added: 556 a second with one client, 389 with 64. Three fixes followed. The same benchmark, run on the
@@ -455,6 +456,16 @@ code before and after them, one run after the other:
 
 `internal/raft/flow_test.go` checks that the first two stay fixed, and that a leader sends only
 heartbeats once a follower has caught up from a snapshot.
+
+The failover test also found a bug in elections. A candidate that saw a higher term stepped
+down and restarted its election timer, as a leader does. The Raft paper restarts the timer only
+when a node starts an election, grants a vote, or hears from the leader. So when a node whose
+log was behind asked for votes, a candidate that could win stepped down, refused it, and had to
+wait a whole new timeout before it could try again. On a Windows laptop, one failover needed 5
+elections and took 1.2s. Now a candidate keeps its deadline when it steps down. Over 80 kills
+before and after the fix, rounds with more than 2 elections went from 1 to 0, a new leader
+took over 300ms in 2 rounds instead of 6, and the slowest took 339ms instead of 780ms.
+`TestSteppingDownKeepsTheElectionDeadline` in `internal/raft/node_test.go` checks it.
 
 ## Run three nodes with Docker
     docker compose up --build
