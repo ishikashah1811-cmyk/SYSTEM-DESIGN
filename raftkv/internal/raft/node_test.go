@@ -308,3 +308,33 @@ func TestInstallSnapshotRules(t *testing.T) {
 		t.Fatalf("state machine holds %v, want %v", got, want)
 	}
 }
+
+func TestSteppingDownKeepsTheElectionDeadline(t *testing.T) {
+	// A candidate asks for votes in a newer term, but its log is behind
+	// this node's, which is also a candidate. This node refuses, and keeps
+	// its own deadline: it can win, the other cannot, so it must not be
+	// made to wait longer.
+	n, _, _ := newTestNode(State{Term: 5})
+	n.log = []LogEntry{{Term: 5}}
+	n.role = Candidate
+	deadline := time.Now().Add(20 * time.Millisecond)
+	n.electionDeadline = deadline
+	if reply := n.HandleRequestVote(RequestVoteArgs{Term: 6, CandidateID: "behind"}); reply.VoteGranted {
+		t.Fatal("voted for a candidate whose log is behind")
+	}
+	if n.role != Follower || n.currentTerm != 6 {
+		t.Fatalf("role %v, term %d: want a follower in term 6", n.role, n.currentTerm)
+	}
+	if !n.electionDeadline.Equal(deadline) {
+		t.Fatalf("election deadline moved by %v, want it kept", n.electionDeadline.Sub(deadline))
+	}
+
+	// A leader that steps down gets a new deadline in the future: it kept
+	// none running while it led.
+	n.role = Leader
+	n.electionDeadline = time.Now().Add(-time.Hour)
+	n.HandleRequestVote(RequestVoteArgs{Term: 7, CandidateID: "behind"})
+	if n.role != Follower || !n.electionDeadline.After(time.Now()) {
+		t.Fatalf("role %v, deadline %v from now: want a follower with a deadline ahead", n.role, time.Until(n.electionDeadline))
+	}
+}

@@ -917,9 +917,15 @@ func (n *Node) seeTerm(term int) bool {
 	}
 	if n.role != Follower {
 		n.logf("stepping down, saw term %d", term)
-		n.resetElectionTimer()
 	}
+	// A candidate keeps its election deadline: Raft moves it only when a
+	// node starts an election, grants a vote or hears from the leader. If
+	// the newer term came from a candidate whose log is behind, this node
+	// refuses it and may be the one that can win, so it must not wait any
+	// longer. A leader has no deadline running, so it gets a new one, or
+	// it would start an election at once.
 	if n.role == Leader {
+		n.resetElectionTimer()
 		n.failWaiters(ErrLeadershipLost)
 		n.notify() // a waiting ReadIndex fails
 	}
