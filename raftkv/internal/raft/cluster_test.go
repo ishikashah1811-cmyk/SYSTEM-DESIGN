@@ -787,15 +787,19 @@ func TestCutOffLeaderRefusesReads(t *testing.T) {
 	old := waitForLeader(t, c.nodes(c.ids...)...)
 
 	// Cut off, the old leader still thinks it leads, but it cannot get a
-	// majority to confirm that, so it must not answer reads.
+	// majority to confirm that, so it must not answer reads. One read
+	// starts waiting in the background now, so that it is surely waiting
+	// by the time the network heals below. Started later, it could reach
+	// the old leader after it has heard of the new one, and be refused
+	// with a NotLeaderError instead.
 	c.net.partition(old.ID)
+	result := make(chan error, 1)
+	go func() { result <- c.node(old.ID).ReadIndex(context.Background()) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	if err := c.node(old.ID).ReadIndex(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("read on the cut-off leader: got %v, want a timeout", err)
 	}
-	result := make(chan error, 1)
-	go func() { result <- c.node(old.ID).ReadIndex(context.Background()) }()
 
 	// Meanwhile the others elect a new leader and commit a write the old
 	// leader has not seen. Reads there are fine.
@@ -804,6 +808,11 @@ func TestCutOffLeaderRefusesReads(t *testing.T) {
 	next := waitForLeader(t, c.nodes(rest...)...)
 	if err := c.node(next.ID).ReadIndex(context.Background()); err != nil {
 		t.Fatalf("read on the new leader: %v", err)
+	}
+	select {
+	case err := <-result:
+		t.Fatalf("read on the cut-off leader returned %v while it was still cut off", err)
+	default:
 	}
 
 	// Back on the network, the old leader learns of the newer term and
