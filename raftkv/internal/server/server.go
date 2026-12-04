@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/raftkv/internal/raft"
@@ -27,6 +28,13 @@ const (
 	// leader. A node never passes such a request on again, so it cannot
 	// bounce between nodes while they disagree about who leads.
 	forwardedHeader = "Raftkv-Forwarded"
+
+	// ClientHeader and SeqHeader name a write so that it can be retried
+	// safely: a client picks an ID, numbers its writes 1, 2, 3 and so on,
+	// and sends a retry with the same number. A write the cluster already
+	// applied is not applied again; the retry gets the first answer.
+	ClientHeader = "Raftkv-Client"
+	SeqHeader    = "Raftkv-Seq"
 )
 
 // Backend is what the HTTP API needs from the rest of the node.
@@ -92,6 +100,10 @@ func failed(w http.ResponseWriter, r *http.Request, msg string, err error) {
 		// commit later, or it may be dropped.
 		reply(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "write not confirmed: it may or may not have been saved, try again",
+		})
+	case errors.Is(err, store.ErrStaleRequest):
+		reply(w, http.StatusConflict, map[string]string{
+			"error": "a later write from this client was already applied, so this one was not",
 		})
 	default:
 		log.Printf("%s: %v", msg, err)
@@ -161,20 +173,64 @@ func (a *api) put(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmd := store.Command{Op: store.OpPut, Key: r.PathValue("key"), Value: *req.Value}
-	if _, err := a.propose(r, cmd); err != nil {
+	if !withSession(w, r, &cmd) {
+		return
+	}
+	res, err := a.propose(r, cmd)
+	if err != nil {
 		a.forwardOrFail(w, r, body, "could not save", err)
 		return
 	}
-	reply(w, http.StatusOK, map[string]bool{"ok": true})
+	reply(w, http.StatusOK, answer{"ok": true}.duplicate(res))
 }
 
 func (a *api) delete(w http.ResponseWriter, r *http.Request) {
-	res, err := a.propose(r, store.Command{Op: store.OpDelete, Key: r.PathValue("key")})
+	cmd := store.Command{Op: store.OpDelete, Key: r.PathValue("key")}
+	if !withSession(w, r, &cmd) {
+		return
+	}
+	res, err := a.propose(r, cmd)
 	if err != nil {
 		a.forwardOrFail(w, r, nil, "could not delete", err)
 		return
 	}
-	reply(w, http.StatusOK, map[string]bool{"deleted": res.Existed})
+	reply(w, http.StatusOK, answer{"deleted": res.Existed}.duplicate(res))
+}
+
+// answer is the body of a successful write.
+type answer map[string]bool
+
+// duplicate adds "duplicate": true if res is the saved answer to a retry.
+func (a answer) duplicate(res store.Result) answer {
+	if res.Duplicate {
+		a["duplicate"] = true
+	}
+	return a
+}
+
+// withSession copies the request's client ID and sequence number, if it
+// has them, into cmd. If they are not valid, it answers 400 and returns
+// false.
+func withSession(w http.ResponseWriter, r *http.Request, cmd *store.Command) bool {
+	client, seq := r.Header.Get(ClientHeader), r.Header.Get(SeqHeader)
+	if client == "" && seq == "" {
+		return true
+	}
+	n, err := strconv.ParseUint(seq, 10, 64)
+	switch {
+	case client == "" || seq == "":
+		err = errors.New(ClientHeader + " and " + SeqHeader + " go together")
+	case err != nil || n == 0:
+		err = errors.New(SeqHeader + " must be a whole number from 1 up")
+	case len(client) > store.MaxClientLen:
+		err = errors.New(ClientHeader + " is too long")
+	}
+	if err != nil {
+		reply(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return false
+	}
+	cmd.Client, cmd.Seq = client, n
+	return true
 }
 
 func (a *api) propose(r *http.Request, cmd store.Command) (store.Result, error) {
@@ -206,6 +262,11 @@ func (a *api) forwardOrFail(w http.ResponseWriter, r *http.Request, body []byte,
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for _, h := range []string{ClientHeader, SeqHeader} {
+		if v := r.Header.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
 	}
 	req.Header.Set(forwardedHeader, "1")
 	resp, err := a.client.Do(req)

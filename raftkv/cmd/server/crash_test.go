@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -24,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/raftkv/client"
 )
 
 // The crash test starts real server processes by running this test binary
@@ -50,7 +53,8 @@ func TestMain(m *testing.M) {
 //
 //   - every write that was confirmed (200 OK) is on every node;
 //   - every write whose outcome the client never learned is on every node
-//     or on none;
+//     or on none (the writers retry each write on other nodes for up to 3
+//     seconds, so there are few of these);
 //   - every read that returned 200 OK saw every write confirmed before it
 //     began;
 //   - no two nodes became leader of the same term;
@@ -150,7 +154,7 @@ func TestCrashes(t *testing.T) {
 		stop    = make(chan struct{})
 		wg      sync.WaitGroup
 		stats   crashStats
-		client  = &http.Client{Timeout: 2 * time.Second}
+		hc      = &http.Client{Timeout: 2 * time.Second}
 		ackMu   sync.Mutex
 		acked   []string              // confirmed keys, in the order they were confirmed
 		values  = map[string]string{} // key -> value, for every key ever written
@@ -174,9 +178,19 @@ func TestCrashes(t *testing.T) {
 		}
 	}
 
-	// Writers: each writes keys no other writer uses, to a random node, and
-	// never writes the same key twice.
+	// Writers: each writes keys no other writer uses, and never writes the
+	// same key twice. Each is a client.Client, which retries a write on the
+	// other nodes until one confirms it, for up to 3 seconds. Each starts
+	// with a different node, so some writes go through a follower.
+	var writers []*client.Client
 	for w := 1; w <= 3; w++ {
+		var urls []string
+		for i := range ids {
+			urls = append(urls, nodeURL[ids[(w+i)%len(ids)]])
+		}
+		c := client.New(urls...)
+		c.AttemptTimeout = time.Second
+		writers = append(writers, c)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -185,16 +199,19 @@ func TestCrashes(t *testing.T) {
 				ackMu.Lock()
 				values[key] = value
 				ackMu.Unlock()
-				node := ids[rand.IntN(len(ids))]
-				status, _ := do(client, http.MethodPut, nodeURL[node]+"/kv/"+key, `{"value":"`+value+`"}`)
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				err := c.Put(ctx, key, value)
+				cancel()
 				ackMu.Lock()
-				if status == http.StatusOK {
+				if err == nil {
 					acked = append(acked, key)
 					stats.confirmed.Add(1)
 				} else {
 					unknown = append(unknown, key)
 					stats.unconfirmed.Add(1)
-					time.Sleep(10 * time.Millisecond)
+					if !errors.Is(err, client.ErrUnconfirmed) {
+						report("write of %s refused: %v", key, err)
+					}
 				}
 				ackMu.Unlock()
 			}
@@ -218,7 +235,7 @@ func TestCrashes(t *testing.T) {
 				want := values[key]
 				ackMu.Unlock()
 				node := ids[rand.IntN(len(ids))]
-				status, body := do(client, http.MethodGet, nodeURL[node]+"/kv/"+key, "")
+				status, body := do(hc, http.MethodGet, nodeURL[node]+"/kv/"+key, "")
 				stats.reads.Add(1)
 				switch status {
 				case http.StatusOK:
@@ -300,7 +317,7 @@ func TestCrashes(t *testing.T) {
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		status, _ := do(client, http.MethodPut, nodeURL[ids[0]]+"/kv/final", `{"value":"done"}`)
+		status, _ := do(hc, http.MethodPut, nodeURL[ids[0]]+"/kv/final", `{"value":"done"}`)
 		if status == http.StatusOK {
 			break
 		}
@@ -314,14 +331,14 @@ func TestCrashes(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	waitInSync(t, client, nodeURL, ids)
+	waitInSync(t, hc, nodeURL, ids)
 
 	// Every confirmed write is on every node, and every other write is on
 	// every node or on none. Each node answers from its own copy here.
 	check := func(key string, mustExist bool) {
 		var on []string
 		for _, id := range ids {
-			status, body := do(client, http.MethodGet, nodeURL[id]+"/kv/"+key+"?stale=true", "")
+			status, body := do(hc, http.MethodGet, nodeURL[id]+"/kv/"+key+"?stale=true", "")
 			switch {
 			case status == http.StatusOK && valueOf(body) == values[key]:
 				on = append(on, id)
@@ -392,8 +409,15 @@ func TestCrashes(t *testing.T) {
 	for term := range leaders {
 		maxTerm = max(maxTerm, term)
 	}
+	var retries, duplicates int64
+	for _, c := range writers {
+		retries += c.Stats().Retries
+		duplicates += c.Stats().Duplicates
+	}
 	t.Logf("%d writes confirmed, %d not confirmed (of which %d were saved anyway); %d of %d reads answered",
 		stats.confirmed.Load(), stats.unconfirmed.Load(), stats.savedAnyway.Load(), stats.confirmedReads.Load(), stats.reads.Load())
+	t.Logf("writers retried %d times; %d retries found the write already saved, and were not applied again",
+		retries, duplicates)
 	t.Logf("%d kills, %d restarts, %d partitions, %d one-way cuts, %d links losing replies, %d heals",
 		stats.kills.Load(), stats.restarts.Load(), stats.partitions.Load(), stats.linkCuts.Load(), stats.lostReplies.Load(), stats.heals.Load())
 	t.Logf("%d leaders elected, up to term %d; %d snapshots taken, %d installed by a follower",
@@ -412,7 +436,7 @@ var becameLeader = regexp.MustCompile(`term (\d+), became leader`)
 
 // waitInSync waits until every node agrees on the leader and has committed
 // everything in the leader's log.
-func waitInSync(t *testing.T, client *http.Client, nodeURL map[string]string, ids []string) {
+func waitInSync(t *testing.T, hc *http.Client, nodeURL map[string]string, ids []string) {
 	t.Helper()
 	type status struct {
 		Role                   string
@@ -424,7 +448,7 @@ func waitInSync(t *testing.T, client *http.Client, nodeURL map[string]string, id
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		last = last[:0]
 		for _, id := range ids {
-			code, body := do(client, http.MethodGet, nodeURL[id]+"/raft/status", "")
+			code, body := do(hc, http.MethodGet, nodeURL[id]+"/raft/status", "")
 			var s status
 			if code != http.StatusOK || json.Unmarshal([]byte(body), &s) != nil {
 				break
@@ -442,7 +466,7 @@ func waitInSync(t *testing.T, client *http.Client, nodeURL map[string]string, id
 }
 
 // do sends one request and returns the status, or 0 if there was no answer.
-func do(client *http.Client, method, url, body string) (int, string) {
+func do(hc *http.Client, method, url, body string) (int, string) {
 	var r io.Reader
 	if body != "" {
 		r = strings.NewReader(body)
@@ -451,7 +475,7 @@ func do(client *http.Client, method, url, body string) (int, string) {
 	if err != nil {
 		return 0, ""
 	}
-	resp, err := client.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return 0, ""
 	}

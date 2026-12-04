@@ -94,10 +94,11 @@ func TestLeaderUnreachable(t *testing.T) {
 	}
 }
 
-// TestAnyNodeServesLatestData runs three real nodes, each with the
-// key-value API and Raft on one HTTP server, and sends writes and reads to
-// every one of them.
-func TestAnyNodeServesLatestData(t *testing.T) {
+// startCluster starts three nodes, each with its own store and HTTP API on
+// a real port. It returns their IDs, a function giving each one's URL, and
+// their stores. Everything stops when the test ends.
+func startCluster(t *testing.T) ([]string, func(string) string, map[string]*store.Store) {
+	t.Helper()
 	ids := []string{"node1", "node2", "node3"}
 	servers := map[string]*httptest.Server{}
 	for _, id := range ids {
@@ -133,9 +134,17 @@ func TestAnyNodeServesLatestData(t *testing.T) {
 		servers[id].Config.Handler = mux
 		servers[id].Start()
 		node.Start()
-		defer servers[id].Close()
-		defer node.Stop()
+		t.Cleanup(servers[id].Close)
+		t.Cleanup(node.Stop)
 	}
+	return ids, url, stores
+}
+
+// TestAnyNodeServesLatestData runs three real nodes, each with the
+// key-value API and Raft on one HTTP server, and sends writes and reads to
+// every one of them.
+func TestAnyNodeServesLatestData(t *testing.T) {
+	ids, url, stores := startCluster(t)
 
 	// Until a leader is elected, writes fail. Then every node accepts them.
 	deadline := time.Now().Add(5 * time.Second)

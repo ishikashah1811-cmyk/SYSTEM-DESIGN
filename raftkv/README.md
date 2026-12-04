@@ -72,12 +72,59 @@ writes (etcd calls these serializable reads):
 - Start the old leader again. It rejoins as a follower and receives the writes it missed.
 - Stop both followers and write to the leader: after 5 seconds it answers
   `503 write not confirmed`, because it cannot reach a majority. That write may still be kept
-  once the others return, or it may be dropped, so the client should check or retry.
+  once the others return, or it may be dropped, so the client should retry it (see Retrying
+  writes safely, next).
 - Stop all three and start them again: every node rebuilds its data from its log.
 
 To watch the same thing in a test, over real HTTP connections:
 
     go test ./internal/raft -run ThreeNodes -v
+
+### Retrying writes safely
+A `503` for a write means the node cannot tell whether it was saved: the leader may have saved
+it and only the answer was lost. Sending the same PUT again is risky. If another client changed
+the key in between, the retry would overwrite their change.
+
+So a client can number its writes. It picks an ID, numbers its writes 1, 2, 3, sends both in
+the `Raftkv-Client` and `Raftkv-Seq` headers, and sends a retry with the same number, to any
+node:
+
+    curl -X PUT localhost:3001/kv/name -H 'Raftkv-Client: ishika' -H 'Raftkv-Seq: 1' -d '{"value":"hello"}'
+    {"ok":true}
+    curl -X PUT localhost:3002/kv/name -d '{"value":"from someone else"}'
+    {"ok":true}
+    curl -X PUT localhost:3003/kv/name -H 'Raftkv-Client: ishika' -H 'Raftkv-Seq: 1' -d '{"value":"hello"}'
+    {"duplicate":true,"ok":true}
+    curl localhost:3001/kv/name
+    {"key":"name","value":"from someone else"}
+
+Every node remembers each client's latest write number and the answer that write got. A write
+with the same number gets the same answer again and is not applied again, so the other client's
+value stays. A retried DELETE still answers `"deleted":true`, where applying it twice would say
+`false`. A write with an older number is a late copy of one the client already gave up on: it
+gets `409 Conflict` and is not applied.
+
+The rules for a client:
+- one write at a time per ID: send write 2 once write 1 succeeded or you gave up on it (to write
+  in parallel, use one ID per worker);
+- a retry is the same request with the same number;
+- writes without the headers work as before, but a retry of one is applied again.
+
+Nodes remember the 10,000 clients that wrote most recently, and forget the least recent one
+after that. The table is part of every snapshot, so a node restored from a snapshot still has
+it. This is the method in section 6.3 of the Raft dissertation (client sessions), with a limit
+on the number of clients instead of a time limit.
+
+The Go client in `client/` does all of this:
+
+    c := client.New("http://localhost:3001", "http://localhost:3002", "http://localhost:3003")
+    err := c.Put(ctx, "name", "hello")
+
+It picks a random ID and numbers its writes. When a node does not answer, or answers `502`, `503`
+or `504`, it tries the next node, waiting 10ms, then 20ms, and so on up to 500ms between tries,
+until a node answers or the context ends (after 10 seconds if the context has no deadline). If
+it gives up on a write, the error is `client.ErrUnconfirmed`: the write may or may not have been
+saved.
 
 ## How a write flows
 1. `PUT /kv/name` reaches the leader, straight from the client or passed on by a follower. The
@@ -88,6 +135,8 @@ To watch the same thing in a test, over real HTTP connections:
    (fsync), and replies yes.
 4. With its own copy and one follower's, the leader has a majority (2 of 3): the entry is
    committed. The leader applies it to its key-value map and answers the client `{"ok":true}`.
+   (A retry of a write that was already applied is committed too, but applying it changes
+   nothing: every node finds the same client and number in its table and skips it.)
 5. The next `append-entries` tells the followers the new commit index, and they apply the entry
    to their own maps.
 
@@ -195,7 +244,8 @@ proxies the test controls. It does one of these every 100 to 600ms:
 - makes a link lose its replies;
 - heals the network.
 
-Clients send writes and reads over HTTP to random nodes.
+Readers send reads to random nodes. Writers use the Go client, so a write that fails is retried
+on the other nodes, with the same number, for up to 3 seconds.
 
 At the end, both tests bring every node back, wait for the cluster to recover, and check that:
 - no two nodes were ever leader in the same term;
@@ -220,6 +270,12 @@ When the snapshot or its answer was lost, the leader waited 30 seconds for an an
 send that follower nothing else meanwhile. Now the wait depends on the snapshot's size: ten
 election timeouts plus a second per megabyte, so 3 seconds for a small store with the default
 settings. Also, `Stop` now gives up on messages still on their way instead of waiting for them.
+
+**What retries changed.** In three 10-second runs of the real-process test without retries,
+430 to 822 writes per run ended unconfirmed. With the Go client's retries, 3 or 4 per run did,
+out of 1,247 to 2,036 writes. In each run, 3 to 9 retries found their write already saved (the
+first try had gone through and only its answer was lost); without write numbers, each of those
+would have been applied twice.
 
 ## Run three nodes with Docker
     docker compose up --build
@@ -248,7 +304,9 @@ Environment variables, all optional:
                        Raft commands and checks reads with ReadIndex; StateMachine connects the
                        store to Raft
     internal/store/    key-value state machine: Apply one command, Get a value, Snapshot and
-                       Restore the whole map
+                       Restore the whole map; remembers each client's latest write, so a retry
+                       is not applied twice
+    client/            Go client: retries on other nodes, numbers its writes
     internal/raft/     consensus: leader election, log replication, commit, ReadIndex,
                        snapshots, storage, HTTP transport; chaos_test.go runs clusters
                        through random failures
@@ -269,4 +327,6 @@ A write flows `server (passed on to the leader if needed) -> raft.Node.Propose -
 - [x] Snapshots and log trimming (Raft section 7), with `install-snapshot` for followers that fall behind
 - [x] Crash testing: random crashes, restarts and network failures, in one process and with real
       server processes
+- [x] Safe retries: numbered writes are applied once however often they are retried (Raft
+      dissertation section 6.3), and a Go client that retries on other nodes
 - [ ] Benchmarks
