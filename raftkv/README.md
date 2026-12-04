@@ -301,59 +301,62 @@ within which 50%, 95% of requests finished):
 
     Writes sent to the leader
       clients   per sec       p50       p95       p99       max
-            1       560    1.67ms    2.37ms    3.70ms    29.5ms
-            4     1,247    2.92ms    4.36ms    7.15ms    37.1ms
-           16     1,668    8.57ms    13.0ms    46.0ms    53.4ms
-           64     1,899    31.4ms    58.5ms    71.3ms    85.7ms
+            1       522    1.78ms    2.60ms    4.38ms    27.8ms
+            4     1,285    2.84ms    4.22ms    6.73ms    30.5ms
+           16     1,610    9.05ms    14.4ms    30.3ms    87.4ms
+           64     1,800    32.4ms    63.2ms    87.8ms     139ms
 
     Writes sent to a follower, which passes them on to the leader
       clients   per sec       p50       p95       p99       max
-            1       465    1.99ms    2.94ms    4.60ms    28.3ms
-            4     1,094    3.33ms    5.06ms    8.41ms    36.6ms
-           16     1,524    9.51ms    19.1ms    32.7ms    43.8ms
-           64     1,652    37.3ms    60.5ms    76.0ms     119ms
+            1       429    2.15ms    3.20ms    4.72ms    36.9ms
+            4     1,061    3.43ms    5.16ms    11.5ms    56.2ms
+           16     1,484    10.1ms    15.2ms    34.8ms    56.4ms
+           64     1,613    37.8ms    62.6ms    80.3ms    99.0ms
 
     Reads from the leader, up to date (it confirms it still leads first)
       clients   per sec       p50       p95       p99       max
-            1     2,609    0.36ms    0.56ms    0.75ms    6.21ms
-            4     6,935    0.52ms    0.96ms    1.80ms    8.91ms
-           16    18,621    0.73ms    1.77ms    3.25ms    14.8ms
-           64    28,866    1.85ms    5.17ms    7.18ms    17.6ms
+            1     2,540    0.38ms    0.55ms    0.73ms    12.2ms
+            4     7,524    0.49ms    0.89ms    1.52ms    7.89ms
+           16    19,740    0.70ms    1.63ms    3.10ms    12.2ms
+           64    32,344    1.63ms    4.72ms    6.61ms    16.0ms
 
     Reads from a follower's own copy (?stale=true), may be slightly behind
       clients   per sec       p50       p95       p99       max
-            1     6,073    0.15ms    0.26ms    0.36ms    5.89ms
-            4    23,655    0.14ms    0.33ms    0.65ms    4.94ms
-           16    46,736    0.22ms    0.93ms    2.62ms    15.6ms
-           64    49,674    0.86ms    4.40ms    7.04ms    20.0ms
+            1     7,057    0.13ms    0.23ms    0.31ms    1.98ms
+            4    26,563    0.13ms    0.28ms    0.57ms    6.79ms
+           16    53,478    0.19ms    0.81ms    2.32ms    12.0ms
+           64    57,846    0.74ms    3.74ms    6.07ms    27.3ms
 
     Killing the leader (SIGKILL) while 4 clients write, 5 times
-      round   killed new leader in writes resume in  slowest write  failed
-          1    node2         290ms           326ms          330ms       0
-          2    node3         263ms           320ms          323ms       0
-          3    node2         166ms           323ms          328ms       0
-          4    node1         203ms           324ms          328ms       0
-          5    node3         186ms           322ms          323ms       0
+      round   killed  elections  new leader in   writes paused  slowest write  failed
+          1    node2          1          268ms           323ms          327ms       0
+          2    node1          1          210ms           320ms          323ms       0
+          3    node3          1          166ms           321ms          322ms       0
+          4    node2          2          330ms          1141ms         1143ms       0
+          5    node1          1          193ms           319ms          321ms       0
 
-A second run gave throughput within about 13% of these. What they show:
+Over three runs, throughput varied by up to about 13%. What the numbers show:
 - **A write waits for two fsyncs, one after the other**: the leader saves the entry, then a
-  follower does. With one client, a write takes 1.7ms.
-- **Writes level off near 1,900 per second.** The leader saves each new entry with its own fsync
-  while holding the node's lock, so at 0.4ms each it cannot save many more. Followers already
-  save each batch the leader sends with one fsync; saving the leader's entries in batches too
-  (group commit) is the next step for write throughput.
+  follower does. With one client, a write takes about 1.8ms.
+- **Writes level off at about 1,800 to 1,900 per second.** The leader saves each new entry with
+  its own fsync while holding the node's lock, so at 0.4ms each it cannot save many more.
+  Followers already save each batch the leader sends with one fsync; saving the leader's
+  entries in batches too (group commit) is the next step for write throughput.
 - **Up-to-date reads need no fsync**, only a round of heartbeats, shared by every read that
   arrives meanwhile.
-- **Stale reads** are answered from memory by any node, about 50,000 a second: the CPU is the
-  limit, with the benchmark's own clients on the same machine.
+- **Stale reads** are answered from memory by any node, 50,000 to 58,000 a second: the CPU is
+  the limit, with the benchmark's own clients on the same machine.
 - **Failover.** The followers notice the leader is gone when their election timeout (150-300ms)
-  runs out; a new leader was elected 166-290ms after the kill. Writes resumed about 320ms after
-  it: the client waits 10, 20, 40, 80, then 160ms between tries, so its first try after the
-  election comes at about 310ms. No write failed: each was retried until the new leader
-  confirmed it.
+  runs out, and a new leader is usually elected about 160-300ms after the kill. Writes then
+  pause for about 320ms in all: a client waits 10, 20, 40, 80, then 160ms between tries, so its
+  first try after the election comes at about 310ms. Sometimes the first election finds no
+  winner, such as when both remaining nodes ask for votes at the same moment; both wait another
+  election timeout, and writes pause for about 1.1s, as in round 4 above. That happened in 9
+  of 158 kills over several runs, about 6%. No write failed in any run: each was retried until
+  the new leader confirmed it.
 
-**What the benchmark found.** The first run showed writes getting slower as clients were added:
-556 a second with one client, 389 with 64. Three fixes followed. The same benchmark, run on the
+**What the benchmark found.** On the code before these fixes, writes got slower as clients were
+added: 556 a second with one client, 389 with 64. Three fixes followed. The same benchmark, run on the
 code before and after them, one run after the other:
 
 | | Before | After |
