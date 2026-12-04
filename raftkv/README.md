@@ -7,6 +7,52 @@ Every node keeps a full copy of the data, so the store keeps working, and loses 
 confirmed, while any one of the three nodes is down. Snapshots keep each node's log file short,
 however many writes it has seen.
 
+## Architecture
+```mermaid
+flowchart LR
+    client["Client<br/>curl or the Go client"]
+
+    subgraph n1["node1 (leader)"]
+        api1["HTTP API<br/>internal/server"]
+        raft1["Raft node<br/>internal/raft"]
+        log1[("raft.log<br/>internal/wal")]
+        kv1["key-value store<br/>internal/store"]
+        api1 -->|"writes: Propose<br/>reads: ReadIndex"| raft1
+        raft1 -->|"save, fsync"| log1
+        raft1 -->|"apply once committed"| kv1
+        api1 -->|"read once confirmed"| kv1
+    end
+
+    subgraph n2["node2 (follower)"]
+        api2["HTTP API"]
+        raft2["Raft node"]
+        log2[("raft.log")]
+        kv2["key-value store"]
+        raft2 --> log2
+        raft2 --> kv2
+    end
+
+    subgraph n3["node3 (follower)"]
+        raft3["Raft node"]
+        log3[("raft.log")]
+        kv3["key-value store"]
+        raft3 --> log3
+        raft3 --> kv3
+    end
+
+    client -->|"PUT, GET, DELETE /kv/key"| api1
+    client -.->|"or any other node"| api2
+    api2 -.->|"passes the request on"| api1
+    raft1 <-->|"append-entries, request-vote,<br/>install-snapshot over HTTP"| raft2
+    raft1 <--> raft3
+```
+
+Each node runs the same program. The HTTP API turns a write into a command for the Raft node,
+which saves it to `raft.log` and copies it to the other nodes. Once a majority have saved it,
+every node applies it to its own key-value store, in the same order. A follower that gets a
+request passes it on to the leader. Which node leads changes when the leader fails: the
+others elect a new one.
+
 ## Run
     go test ./...
     go run ./cmd/server
@@ -127,6 +173,27 @@ it gives up on a write, the error is `client.ErrUnconfirmed`: the write may or m
 saved.
 
 ## How a write flows
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant L as Leader
+    participant A as Follower 1
+    participant B as Follower 2
+    C->>L: PUT /kv/name (a follower would pass it on)
+    L->>L: add to the log, save to raft.log (fsync)
+    L->>A: append-entries
+    L->>B: append-entries
+    A->>A: save (fsync)
+    A-->>L: saved
+    Note over L: 2 of 3 have it: committed
+    L->>L: apply to the store
+    L-->>C: {"ok":true}
+    B-->>L: saved (a moment later)
+    L->>A: next append-entries: the new commit index
+    L->>B: next append-entries: the new commit index
+    Note over A,B: each applies it to its own store
+```
+
 1. `PUT /kv/name` reaches the leader, straight from the client or passed on by a follower. The
    server turns it into a command, `{"op":"put","key":"name","value":"ishika"}`.
 2. The leader appends the command to its log, saves it to `raft.log` (fsync), and sends it to
