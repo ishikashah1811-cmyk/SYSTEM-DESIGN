@@ -1,0 +1,8 @@
+# built programs
+bin/
+*.exe
+# SDP files ffplay uses for testing
+*.sdp
+# Python
+__pycache__/
+.venv/
