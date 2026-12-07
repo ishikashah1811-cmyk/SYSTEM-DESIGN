@@ -63,5 +63,43 @@ function connect() {
   window.pc = pc; // for poking around in the console
 }
 
+// Keyboard: every key press goes to the game on the "input" channel. That
+// channel drops late or lost messages rather than resending them, so each
+// event carries every key held down after it, and while any key is held the
+// list is sent again every 100ms: a lost key-up is fixed by the next message.
+const sid = Math.random().toString(36).slice(2, 10); // tells this page load apart from others
+let seq = 0;
+const held = new Set();
+
+function sendInput(event) {
+  const dc = window.inputChannel;
+  if (!dc || dc.readyState !== "open") return;
+  dc.send(JSON.stringify({ sid, seq: ++seq, ...event, held: [...held], clientTs: performance.now() }));
+}
+window.sendInput = sendInput;
+
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"]);
+addEventListener("keydown", (e) => {
+  if (SCROLL_KEYS.has(e.code)) e.preventDefault(); // the page must not scroll
+  // Auto-repeat adds nothing (held keys are resent anyway), and shortcuts
+  // such as Ctrl+R belong to the browser.
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  held.add(e.code);
+  sendInput({ type: "keydown", key: e.code });
+});
+addEventListener("keyup", (e) => {
+  if (held.delete(e.code)) sendInput({ type: "keyup", key: e.code });
+});
+// Key-ups are lost when the window loses focus: let go of every key.
+addEventListener("blur", () => {
+  if (held.size) {
+    held.clear();
+    sendInput({ type: "state" });
+  }
+});
+setInterval(() => {
+  if (held.size) sendInput({ type: "state" });
+}, 100);
+
 showStatus();
 connect();

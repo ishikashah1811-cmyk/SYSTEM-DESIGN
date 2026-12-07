@@ -4,13 +4,21 @@ A player square you move with the arrow keys or WASD, over a background that
 is always moving, so that compression and packet loss show up on screen. A
 frame counter in the corner tells frames apart in the stream.
 
+The browser's keys arrive as JSON over UDP on 127.0.0.1:9000, from the
+server's input relay. Pressing P (in the browser or here) flips the latency
+marker, the square in the top-left corner, between black and white: the
+browser times how long the flip takes to show up in the video.
+
 Run it with:  python game/game.py
 """
 import argparse
+import json
 import math
 import os
 import random
+import socket
 import sys
+import time
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame  # noqa: E402
@@ -38,6 +46,23 @@ KEYS = {
     "up": (pygame.K_UP, pygame.K_w),
     "down": (pygame.K_DOWN, pygame.K_s),
 }
+# The same keys as the browser names them (KeyboardEvent.code).
+CODES = {
+    "ArrowLeft": "left", "KeyA": "left",
+    "ArrowRight": "right", "KeyD": "right",
+    "ArrowUp": "up", "KeyW": "up",
+    "ArrowDown": "down", "KeyS": "down",
+}
+
+INPUT_ADDR = ("127.0.0.1", 9000)  # where the server's input relay sends key presses
+PROBE_KEY = "KeyP"  # flips the latency marker
+# Keys from the browser are let go if nothing arrives for this long. The
+# browser repeats the held keys every 100ms, so this only happens when a
+# key-up was lost on the way or the browser went away.
+REMOTE_TIMEOUT = 0.5  # seconds
+
+MARKER_SIZE = 64  # the latency marker: a square in the top-left corner
+MARKER_COLORS = ((0, 0, 0), (255, 255, 255))  # black, then white after a flip
 
 
 class Orb:
@@ -63,6 +88,56 @@ class Orb:
             self.y = min(max(self.y, self.r), HEIGHT - self.r)
 
 
+class RemoteInput:
+    """Key presses from the browser, arriving over UDP from the server.
+
+    Each event carries every key held down after it ("held"), so the player
+    moves by the newest event alone: a lost key-up is fixed by the next
+    event.
+    """
+
+    def __init__(self, addr=INPUT_ADDR):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(addr)
+        self.sock.setblocking(False)  # the game never waits for input
+        self.held = set()  # directions held in the browser
+        self.last = 0.0  # when the newest "held" arrived
+        self.events = 0
+
+    @property
+    def port(self):
+        return self.sock.getsockname()[1]
+
+    def poll(self, now):
+        """Read every event that has arrived; return how many probe-key presses there were."""
+        probes = 0
+        while True:
+            try:
+                data = self.sock.recv(4096)
+            except BlockingIOError:
+                break  # nothing more for now
+            except ConnectionResetError:
+                continue  # Windows reports an old failed send this way; not ours to care about
+            try:
+                event = json.loads(data)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            self.events += 1
+            if event.get("held") is not None:
+                self.held = {CODES[c] for c in event["held"] if c in CODES}
+                self.last = now
+            if event.get("type") == "keydown" and event.get("key") == PROBE_KEY:
+                probes += 1
+        if self.held and now - self.last > REMOTE_TIMEOUT:
+            self.held = set()
+        return probes
+
+    def close(self):
+        self.sock.close()
+
+
 class Game:
     """The game state. update() moves things on; draw() paints a frame."""
 
@@ -75,6 +150,7 @@ class Game:
         self.time = 0.0
         self.frame = 0
         self.held = set()  # directions being held: "left", "right", "up", "down"
+        self.marker = 0  # the latency marker's colour: 0 black, 1 white
 
     def update(self, dt):
         self.time += dt
@@ -108,7 +184,12 @@ class Game:
         pygame.draw.rect(screen, PLAYER_EDGE, self.player, width=3, border_radius=6)
         label = font.render(f"frame {self.frame:06d}   {fps:4.1f} fps", True, TEXT)
         screen.blit(label, (WIDTH - label.get_width() - 20, 16))
+        # The latency marker goes last, so nothing ever covers it.
+        pygame.draw.rect(screen, MARKER_COLORS[self.marker], (0, 0, MARKER_SIZE, MARKER_SIZE))
         self.frame += 1
+
+    def flip_marker(self):
+        self.marker = 1 - self.marker
 
 
 def held_from_keyboard(pressed):
@@ -135,8 +216,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--frames", type=int, default=0, help="quit after this many frames (for tests)")
     parser.add_argument("--screenshot", help="save the last frame to this PNG file")
+    parser.add_argument("--port", type=int, default=INPUT_ADDR[1], help="UDP port for input from the server")
     args = parser.parse_args(argv)
 
+    try:
+        remote = RemoteInput((INPUT_ADDR[0], args.port))
+    except OSError as e:
+        print(f"game: cannot listen for browser input on port {args.port} ({e}); "
+              "is the game already running? Only the keyboard here works.", flush=True)
+        remote = None
     screen = make_window()
     font = pygame.font.Font(None, 34)
     clock = pygame.time.Clock()
@@ -147,7 +235,16 @@ def main(argv=None):
         for event in pygame.event.get():
             if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                 running = False
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_p:
+                game.flip_marker()
         game.held = held_from_keyboard(pygame.key.get_pressed())
+        if remote:
+            had_input = remote.events > 0
+            for _ in range(remote.poll(time.monotonic())):
+                game.flip_marker()
+            if not had_input and remote.events:
+                print("game: input is arriving from the browser", flush=True)
+            game.held |= remote.held
         game.update(dt)
         game.draw(screen, font, clock.get_fps())
         pygame.display.flip()
@@ -155,6 +252,9 @@ def main(argv=None):
             running = False
     if args.screenshot:
         pygame.image.save(screen, args.screenshot)
+    if remote:
+        print(f"game: {remote.events} input events from the browser", flush=True)
+        remote.close()
     pygame.quit()
 
 

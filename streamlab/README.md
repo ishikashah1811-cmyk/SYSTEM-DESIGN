@@ -119,14 +119,15 @@ Each module has a clear interface so it can be built and tested independently.
 - Receives input events from the `input` DataChannel (JSON or compact binary): `{seq, type, key/button, x, y, clientTs}`.
 - Forwards to the game over local UDP `127.0.0.1:9000`.
 - Logs per-event server receive time for analysis.
-- **Interface:** `NewRelay(gameAddr string) *Relay`, `Handle(msg []byte)`
+- **Interface:** `NewRelay(gameAddr string) *Relay`, `Handle(msg []byte)` (plus `SetLog(w)` for the per-event CSV, server flag `-inputlog`)
+- Event JSON: `{"sid", "seq", "type", "key", "held", "x", "y", "button", "clientTs"}`; the relay adds `serverTs`. `key` is the browser's `KeyboardEvent.code`. `held` lists every key held after the event, and the browser repeats it every 100 ms while keys are held, so a lost key-up is fixed by the next message. Events older than one already forwarded (by `seq`, per page load `sid`) are dropped.
 - **Done when:** pressing keys in the browser moves the player in the game.
 
 ### M5: Test Game (`game/game.py`)
 - Pygame window titled exactly `StreamLab Game`, 1280x720, targets 60 FPS.
 - Visuals: a controllable player square, moving background elements (so compression and loss artifacts are visible), and an on-screen frame counter.
 - Listens on UDP `127.0.0.1:9000` for input events (non-blocking).
-- **Latency marker:** on a designated "probe key" press, a fixed-position high-contrast square (e.g. top-left 64x64) flips color (black <-> white). The client detects this flip in the video to measure input-to-photon latency.
+- **Latency marker:** on a designated "probe key" press (`P`), a fixed-position high-contrast square (e.g. top-left 64x64) flips color (black <-> white). The client detects this flip in the video to measure input-to-photon latency.
 - **Done when:** playable locally with the keyboard, and reacts to UDP input.
 
 ### M6: Client Core and Metrics (`web/app.js`, `web/metrics.js`, `web/latency-probe.js`)
@@ -175,7 +176,7 @@ Modules: M1, M2, M3 (basic), M5 (basic version)
 
 ### Day 2: Input + metrics + overlay
 Modules: M4, M5 (complete), M6, M8
-- [ ] M4 + M5: input DataChannel -> UDP -> game. Add the latency marker square.
+- [x] M4 + M5: input DataChannel -> UDP -> game. Add the latency marker square.
 - [ ] M6: `getStats()` collector, input capture, latency probe.
 - [ ] M8: overlay with uPlot charts and tier text.
 - [ ] Verify input-to-photon latency numbers look sane.

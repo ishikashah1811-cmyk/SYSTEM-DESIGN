@@ -1,6 +1,7 @@
 // Command server runs StreamLab: ffmpeg captures the game window and sends it
 // as RTP to 127.0.0.1:5004, the media pipeline forwards it to WebRTC, and the
-// signaling server connects browsers to it at http://localhost:8080.
+// signaling server connects browsers to it at http://localhost:8080. Key
+// presses from the browser go to the game over UDP 127.0.0.1:9000.
 //
 // Run it from the streamlab folder, so it finds web/.
 package main
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/encoder"
+	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/input"
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/media"
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/signaling"
 )
@@ -23,6 +25,8 @@ func main() {
 	codec := flag.String("codec", "h264_nvenc", `"h264_nvenc" (GPU) or "libx264" (CPU)`)
 	addr := flag.String("addr", "127.0.0.1:8080", "where to serve the page")
 	web := flag.String("web", "web", "folder with the browser client")
+	gameAddr := flag.String("game", "127.0.0.1:9000", "where the game listens for input")
+	inputLog := flag.String("inputlog", "", "write every input event to this CSV file, for analysis")
 	flag.Parse()
 
 	tier, ok := encoder.TierByName(*tierName)
@@ -47,7 +51,17 @@ func main() {
 		log.Fatal(err)
 	}
 
-	srv := signaling.NewServer(signaling.Config{Addr: *addr, WebDir: *web}, pipe, nil, nil)
+	relay := input.NewRelay(*gameAddr)
+	if *inputLog != "" {
+		f, err := os.Create(*inputLog)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer f.Close()
+		relay.SetLog(f)
+	}
+
+	srv := signaling.NewServer(signaling.Config{Addr: *addr, WebDir: *web}, pipe, relay, nil)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil {
 			log.Fatal(err)
@@ -61,5 +75,7 @@ func main() {
 	srv.Close()
 	enc.Stop()
 	pipe.Close()
-	log.Printf("forwarded %+v", pipe.Stats())
+	relay.Close()
+	log.Printf("video: %+v", pipe.Stats())
+	log.Printf("input: %+v", relay.Stats())
 }

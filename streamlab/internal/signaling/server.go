@@ -50,7 +50,7 @@ func (c Config) withDefaults() Config {
 type Server struct {
 	cfg   Config
 	media *media.Pipeline
-	input *input.Relay    // not used until M4
+	input *input.Relay    // gets the "input" channel's messages
 	abr   *abr.Controller // not used until M7
 	api   *webrtc.API
 
@@ -231,9 +231,13 @@ func (s *Server) newSession(ws *websocket.Conn) (*session, error) {
 	for _, dc := range []*webrtc.DataChannel{inputDC, controlDC} {
 		dc.OnOpen(func() { log.Printf("signaling: %q channel open", dc.Label()) })
 	}
-	// M4 hands input messages to the relay, and M7 control messages to the
-	// ABR controller. Until then they are dropped.
-	inputDC.OnMessage(func(webrtc.DataChannelMessage) {})
+	inputDC.OnMessage(func(m webrtc.DataChannelMessage) {
+		if s.input != nil {
+			s.input.Handle(m.Data)
+		}
+	})
+	// M7 hands control messages to the ABR controller. Until then they are
+	// dropped.
 	controlDC.OnMessage(func(webrtc.DataChannelMessage) {})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {

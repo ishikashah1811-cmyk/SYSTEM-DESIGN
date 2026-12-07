@@ -1,6 +1,7 @@
 package signaling
 
 import (
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
+	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/input"
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/media"
 )
 
@@ -23,7 +25,7 @@ import (
 // "connected", see both DataChannels open with the right settings, and
 // receive the video ffmpeg would send.
 func TestBrowserConnects(t *testing.T) {
-	pipe, srv, ts := start(t)
+	pipe, srv, ts := start(t, nil)
 
 	b := dial(t, ts)
 	select {
@@ -65,7 +67,7 @@ func TestBrowserConnects(t *testing.T) {
 }
 
 func TestTwoBrowsers(t *testing.T) {
-	pipe, srv, ts := start(t)
+	pipe, srv, ts := start(t, nil)
 	a, b := dial(t, ts), dial(t, ts)
 	stop := sendVideo(t, pipe.Port())
 	defer stop()
@@ -83,8 +85,43 @@ func TestTwoBrowsers(t *testing.T) {
 	waitFor(t, "Close to end both sessions", func() bool { return srv.Sessions() == 0 })
 }
 
+// TestInputReachesTheGame sends a key press on the browser's input channel
+// and checks that the game's UDP port gets it.
+func TestInputReachesTheGame(t *testing.T) {
+	game, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer game.Close()
+	relay := input.NewRelay(game.LocalAddr().String())
+	defer relay.Close()
+	_, _, ts := start(t, relay)
+
+	b := dial(t, ts)
+	var dc *webrtc.DataChannel
+	select {
+	case dc = <-b.channels["input"]:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the input channel did not open")
+	}
+	if err := dc.SendText(`{"sid":"t","seq":1,"type":"keydown","key":"KeyP","held":["KeyP"],"clientTs":1}`); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2048)
+	game.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, err := game.Read(buf)
+	if err != nil {
+		t.Fatalf("the game got nothing: %v", err)
+	}
+	var e input.Event
+	if err := json.Unmarshal(buf[:n], &e); err != nil || e.Key != "KeyP" || e.ServerTs == 0 {
+		t.Fatalf("the game got %s (%v)", buf[:n], err)
+	}
+	t.Logf("the game got %s", buf[:n])
+}
+
 func TestServesTheClient(t *testing.T) {
-	_, _, ts := start(t)
+	_, _, ts := start(t, nil)
 	resp, err := http.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +135,7 @@ func TestServesTheClient(t *testing.T) {
 
 // start runs a pipeline on a free port and a server for it, serving a
 // copy of the web folder.
-func start(t *testing.T) (*media.Pipeline, *Server, *httptest.Server) {
+func start(t *testing.T, relay *input.Relay) (*media.Pipeline, *Server, *httptest.Server) {
 	t.Helper()
 	pipe := media.NewPipeline(0)
 	if err := pipe.Start(); err != nil {
@@ -107,7 +144,7 @@ func start(t *testing.T) (*media.Pipeline, *Server, *httptest.Server) {
 	t.Cleanup(pipe.Close)
 	web := t.TempDir()
 	os.WriteFile(filepath.Join(web, "index.html"), []byte("<video></video>"), 0o644)
-	srv := NewServer(Config{WebDir: web, LoopbackOnly: true}, pipe, nil, nil)
+	srv := NewServer(Config{WebDir: web, LoopbackOnly: true}, pipe, relay, nil)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(func() { srv.Close(); ts.Close() })
 	return pipe, srv, ts
