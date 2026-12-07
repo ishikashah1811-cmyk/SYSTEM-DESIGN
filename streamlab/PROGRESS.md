@@ -18,9 +18,9 @@
 - input.Relay and abr.Controller are empty placeholders (M4, M7), so NewServer has its documented signature already.
 - Clumsy is not installed or tried yet (needed on day 3).
 
-## Day 2: input + metrics + overlay (done; waiting for the laptop check)
+## Day 2: input + metrics + overlay (done)
 
-**Acceptance:** play the game from the browser, with the overlay showing live RTT / jitter / loss / bitrate / FPS / input latency. Checked here end to end: the real game on a virtual X screen (Xvfb), captured with `-source x11`, CPU encoder (libx264), headless Chromium. Still to check on the laptop (gdigrab + NVENC + Chrome).
+**Acceptance:** play the game from the browser, with the overlay showing live RTT / jitter / loss / bitrate / FPS / input latency. Checked on the developer's laptop (gdigrab + NVENC + Chrome): everything works. Also checked here end to end: the real game on a virtual X screen (Xvfb), captured with `-source x11`, CPU encoder (libx264), headless Chromium.
 
 ### Done
 | Module | What | How it was checked |
