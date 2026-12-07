@@ -36,7 +36,7 @@
 | T4 | 1280x720 @ 60 fps, 6.0 Mbps | 57 / 73 ms | 0 of 14 |
 | T0 | 480x270 @ 30 fps, 0.48 Mbps | 59 / 59 ms | 0 of 11 |
 
-About 22 ms of that is input -> game -> capture -> encode -> network (the frame's arrival), the rest is the jitter buffer, decoding and display. Within the README's 30-150 ms.
+Of that, input -> game -> capture -> encode -> network (until the frame arrives) took a median 22 ms at T4 and 34 ms at T0 (one frame lasts twice as long at 30 fps); the rest is the jitter buffer, decoding and display. Within the README's 30-150 ms.
 
 ### Broken or open
 - The tier line says "tier –" until the server reports tiers (M7, day 3).
