@@ -88,23 +88,32 @@ func (n *Net) Set(cfg Config) { n.cfg.Store(&cfg) }
 // Get returns the current network.
 func (n *Net) Get() Config { return *n.cfg.Load() }
 
-// ListenUDP opens a UDP socket that drops and delays packets.
+// MDNSPort is where WebRTC looks up ".local" names (mDNS). Those sockets are
+// not the stream's traffic, and they are left as they are: mDNS reads packet
+// details through the real socket type, and through a wrapper it fails on
+// every read, using a whole CPU core and never closing.
+const MDNSPort = 5353
+
+// ListenUDP opens a UDP socket that drops and delays packets (except mDNS).
 func (n *Net) ListenUDP(network string, laddr *net.UDPAddr) (transport.UDPConn, error) {
 	c, err := n.Net.ListenUDP(network, laddr)
 	if err != nil {
 		return nil, err
 	}
-	if udp, ok := c.(*net.UDPConn); ok {
+	if udp, ok := c.(*net.UDPConn); ok && (laddr == nil || laddr.Port != MDNSPort) {
 		return &Conn{UDPConn: udp, cfg: n.cfg}, nil
 	}
 	return c, nil
 }
 
-// ListenPacket opens a packet socket; UDP ones drop and delay packets.
+// ListenPacket opens a packet socket; UDP ones drop and delay packets (except mDNS).
 func (n *Net) ListenPacket(network, address string) (net.PacketConn, error) {
 	c, err := n.Net.ListenPacket(network, address)
 	if err != nil {
 		return nil, err
+	}
+	if _, port, _ := net.SplitHostPort(address); port == strconv.Itoa(MDNSPort) {
+		return c, nil
 	}
 	if udp, ok := c.(*net.UDPConn); ok {
 		return &Conn{UDPConn: udp, cfg: n.cfg}, nil

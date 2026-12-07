@@ -22,6 +22,7 @@ import (
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/encoder"
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/input"
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/media"
+	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/netsim"
 )
 
 // TestBrowserConnects plays the browser with a Pion PeerConnection: it
@@ -212,13 +213,7 @@ func drainVideo(b *browser) {
 // TestICEPort checks every browser's WebRTC traffic uses the one UDP port,
 // which Clumsy can then filter on.
 func TestICEPort(t *testing.T) {
-	probe, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := probe.LocalAddr().(*net.UDPAddr).Port
-	probe.Close() // a free port, for the server
-
+	port := freePort(t)
 	pipe := media.NewPipeline(0)
 	if err := pipe.Start(); err != nil {
 		t.Fatal(err)
@@ -251,6 +246,41 @@ func TestICEPort(t *testing.T) {
 	}
 }
 
+// TestNetSimShutsDown: with the simulated network on, a browser that leaves
+// and the server itself must close promptly. They once hung for ever,
+// because netsim also wrapped the socket of mDNS (WebRTC's lookups of
+// ".local" names), which cannot read through a wrapper.
+func TestNetSimShutsDown(t *testing.T) {
+	sim, err := netsim.New(netsim.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipe := media.NewPipeline(0)
+	if err := pipe.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pipe.Close)
+	srv := NewServer(Config{WebDir: t.TempDir(), LoopbackOnly: true, ICEPort: freePort(t), NetSim: sim}, pipe, nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	b := dial(t, ts)
+	select {
+	case <-b.connected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ICE did not reach connected")
+	}
+	b.ws.Close()
+	waitFor(t, "the session to end", func() bool { return srv.Sessions() == 0 })
+	closed := make(chan struct{})
+	go func() { srv.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not close within 5s")
+	}
+}
+
 func TestServesTheClient(t *testing.T) {
 	_, _, ts := start(t, nil)
 	resp, err := http.Get(ts.URL + "/")
@@ -262,6 +292,17 @@ func TestServesTheClient(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "<video") {
 		t.Fatalf("GET / = %d, without a <video>:\n%s", resp.StatusCode, body)
 	}
+}
+
+// freePort returns a UDP port that is free now.
+func freePort(t *testing.T) int {
+	t.Helper()
+	probe, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	return probe.LocalAddr().(*net.UDPAddr).Port
 }
 
 // start runs a pipeline on a free port and a server for it, serving a

@@ -2,6 +2,7 @@ package netsim
 
 import (
 	"net"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -118,5 +119,37 @@ func TestParse(t *testing.T) {
 		if _, err := Parse(bad); err == nil {
 			t.Errorf("Parse(%q) succeeded", bad)
 		}
+	}
+}
+
+func TestLeavesMDNSAlone(t *testing.T) {
+	n, err := New(Config{LossPct: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := n.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if _, ok := c.(*Conn); !ok {
+		t.Fatalf("an ordinary socket is a %T, not simulated", c)
+	}
+	// The machine's own mDNS service may hold port 5353: then skip.
+	m, err := n.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: MDNSPort})
+	if err != nil {
+		t.Skipf("port %d is busy: %v", MDNSPort, err)
+	}
+	m.Close()
+	if _, ok := m.(*net.UDPConn); !ok {
+		t.Fatalf("ListenUDP: the mDNS socket is a %T, want the real *net.UDPConn", m)
+	}
+	p, err := n.ListenPacket("udp4", "127.0.0.1:"+strconv.Itoa(MDNSPort))
+	if err != nil {
+		t.Skipf("port %d is busy: %v", MDNSPort, err)
+	}
+	p.Close()
+	if _, ok := p.(*net.UDPConn); !ok {
+		t.Fatalf("ListenPacket: the mDNS socket is a %T, want the real *net.UDPConn", p)
 	}
 }
