@@ -166,11 +166,11 @@ Each module has a clear interface so it can be built and tested independently.
 ### Day 1: One-way stream working
 Modules: M1, M2, M3 (basic), M5 (basic version)
 - [ ] Install Go 1.22+, ffmpeg (full build), Clumsy, Python 3 + pygame. Confirm `ffmpeg -encoders | findstr nvenc` lists `h264_nvenc`.
-- [ ] Init repo, `go mod init`, add `pion/webrtc/v4` and `gorilla/websocket` (or `nhooyr.io/websocket`).
-- [ ] M5: basic Pygame game (moving objects, window titled `StreamLab Game`).
-- [ ] M2: ffmpeg manager with one default tier.
-- [ ] M3: UDP RTP listener -> `TrackLocalStaticRTP`.
-- [ ] M1: signaling server + minimal `index.html` with `<video>`.
+- [x] Init repo, `go mod init`, add `pion/webrtc/v4` and `gorilla/websocket` (or `nhooyr.io/websocket`).
+- [x] M5: basic Pygame game (moving objects, window titled `StreamLab Game`).
+- [x] M2: ffmpeg manager with one default tier.
+- [x] M3: UDP RTP listener -> `TrackLocalStaticRTP`.
+- [x] M1: signaling server + minimal `index.html` with `<video>`.
 - **Acceptance:** game window appears live in the browser. Document the end-to-end startup steps.
 
 ### Day 2: Input + metrics + overlay
@@ -258,11 +258,15 @@ pip install pygame matplotlib pandas
 # verify NVENC
 ffmpeg -encoders | findstr nvenc
 
-# run
-python game/game.py
-go run ./cmd/server
-# open http://localhost:8080
+# run, from the streamlab folder, in two terminals
+python game/game.py          # terminal 1: keep the game window visible (not minimized)
+go run ./cmd/server          # terminal 2
+# open http://localhost:8080 in Chrome or Edge (Chromium builds without H.264 cannot play it)
 ```
+
+Startup order does not matter: the server keeps restarting ffmpeg until the game window exists. The status line under the video should read `ws: open  ice: connected  input: open  control: open`.
+
+Server flags: `-source test` streams ffmpeg's test pattern instead of the game, `-codec libx264` encodes on the CPU (no NVIDIA GPU), `-tier T0`..`T4` picks the quality (default T4), `-addr` and `-web` change where the page is served from. Stop with Ctrl+C.
 
 **Clumsy usage:** filter `udp and (outbound or inbound)` scoped to the WebRTC ports (or `ip.DstAddr == 127.0.0.1`), then enable Lag / Drop / Throttle as per the scenario. Note: since traffic is on localhost, make sure Clumsy's filter actually matches the WebRTC UDP traffic (check ports in Chrome's `chrome://webrtc-internals`).
 
