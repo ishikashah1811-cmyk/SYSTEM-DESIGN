@@ -133,7 +133,7 @@ Each module has a clear interface so it can be built and tested independently.
 ### M6: Client Core and Metrics (`web/app.js`, `web/metrics.js`, `web/latency-probe.js`)
 - WebRTC connection setup against M1. Captures keyboard/mouse (including pointer lock if needed) and sends over the `input` channel (`ordered: false, maxRetransmits: 0`).
 - **Metrics collector:** polls `RTCPeerConnection.getStats()` every 1s and extracts: RTT, jitter, packets lost / loss %, inbound bitrate, FPS (`framesPerSecond` / `framesDecoded` delta), resolution, freeze count and total freeze duration, decode time.
-- Sends a compact stats report to the server on the `control` channel every 1s (feeds the ABR).
+- Sends a compact stats report to the server on the `control` channel every 1s (feeds the ABR): `{"type":"stats","rtt","jitter","loss","kbps","fps","w","h","freezes","freezeMs","decode","i2p"}` (times in ms, `loss` in %, `freezes` = new freezes in the last second, `i2p` = median probe latency or null). The server tells the page about tier changes with `{"type":"tier","name","width","height","fps","bitrate"}`.
 - **Latency probe:** on probe-key `keydown`, record `t0 = performance.now()`. Use `requestVideoFrameCallback` to draw frames to a hidden canvas, sample the marker region, and when the color flips, compute `input-to-photon = now - t0`. Keep a rolling list (median, p95).
 - **Done when:** all metrics are readable in the console and the latency probe reports plausible numbers (expect 30-150 ms locally).
 
@@ -177,9 +177,9 @@ Modules: M1, M2, M3 (basic), M5 (basic version)
 ### Day 2: Input + metrics + overlay
 Modules: M4, M5 (complete), M6, M8
 - [x] M4 + M5: input DataChannel -> UDP -> game. Add the latency marker square.
-- [ ] M6: `getStats()` collector, input capture, latency probe.
-- [ ] M8: overlay with uPlot charts and tier text.
-- [ ] Verify input-to-photon latency numbers look sane.
+- [x] M6: `getStats()` collector, input capture, latency probe.
+- [x] M8: overlay with uPlot charts and tier text.
+- [x] Verify input-to-photon latency numbers look sane.
 - **Acceptance:** play the game from the browser, and the overlay shows live RTT / jitter / loss / bitrate / FPS / input latency.
 
 ### Day 3: Adaptive bitrate
@@ -267,7 +267,9 @@ go run ./cmd/server          # terminal 2
 
 Startup order does not matter: the server keeps restarting ffmpeg until the game window exists. The status line under the video should read `ws: open  ice: connected  input: open  control: open`.
 
-Server flags: `-source test` streams ffmpeg's test pattern instead of the game, `-codec libx264` encodes on the CPU (no NVIDIA GPU), `-tier T0`..`T4` picks the quality (default T4), `-addr` and `-web` change where the page is served from. Stop with Ctrl+C.
+In the browser: click the page, then arrows/WASD move the player, a left click moves it to the mouse, **P** measures input-to-photon latency (or use the overlay's buttons; `?autoprobe=2000` probes every 2s), and **`** (backquote) shows or hides the overlay. Everything is also in the browser console under `streamlab` (for example `streamlab.metrics.latest`, `streamlab.probe.summary()`).
+
+Server flags: `-source test` streams ffmpeg's test pattern instead of the game (`-source x11` captures an X11 screen on Linux), `-codec libx264` encodes on the CPU (no NVIDIA GPU), `-tier T0`..`T4` picks the quality (default T4), `-addr` and `-web` change where the page is served from. Stop with Ctrl+C.
 
 **Clumsy usage:** filter `udp and (outbound or inbound)` scoped to the WebRTC ports (or `ip.DstAddr == 127.0.0.1`), then enable Lag / Drop / Throttle as per the scenario. Note: since traffic is on localhost, make sure Clumsy's filter actually matches the WebRTC UDP traffic (check ports in Chrome's `chrome://webrtc-internals`).
 

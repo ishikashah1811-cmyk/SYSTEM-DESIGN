@@ -18,7 +18,32 @@
 - input.Relay and abr.Controller are empty placeholders (M4, M7), so NewServer has its documented signature already.
 - Clumsy is not installed or tried yet (needed on day 3).
 
-## Next: Day 2 (input + metrics + overlay)
-1. M4 + M5: input DataChannel -> UDP 127.0.0.1:9000 -> game. Add the latency marker square.
-2. M6: getStats() collector, input capture, latency probe.
-3. M8: overlay with uPlot charts and tier text.
+## Day 2: input + metrics + overlay (done; waiting for the laptop check)
+
+**Acceptance:** play the game from the browser, with the overlay showing live RTT / jitter / loss / bitrate / FPS / input latency. Checked here end to end: the real game on a virtual X screen (Xvfb), captured with `-source x11`, CPU encoder (libx264), headless Chromium. Still to check on the laptop (gdigrab + NVENC + Chrome).
+
+### Done
+| Module | What | How it was checked |
+|---|---|---|
+| M4 | Input relay: JSON events from the "input" channel -> UDP 127.0.0.1:9000. Adds serverTs, drops events older than one already forwarded (per page load), optional CSV log (`-inputlog`) | 3 tests + a test through a real WebRTC connection |
+| M5 complete | The game reads UDP input (non-blocking): held keys move the player (let go after 0.5s of silence), a left click moves it to the mouse, P flips the 64x64 latency marker (top-left, always on top). Frame counter moved to the bottom-left | 10 tests; holding ArrowRight 1s in Chromium moved the real game's player 420 px |
+| M6 | metrics.js (getStats every 1s: RTT, jitter, jitter buffer, loss %, bitrate, FPS, resolution, freezes, decode time, NACK/PLI), stats report to the server on "control" every 1s, keyboard + mouse input, latency-probe.js (requestVideoFrameCallback, samples the marker, median/p95, auto mode) | Chromium: all metrics filled in, no page errors, 1 report a second |
+| M8 | overlay.js: six uPlot charts of the last 60s (RTT, jitter, loss, bitrate, FPS, input-to-photon), readout, tier line and tier-change markers, probe buttons; ` toggles it | Screenshots; a simulated tier change draws its marker |
+
+### Measured here (not the laptop)
+| Tier | Video | Input-to-photon median / p95 | Probes lost |
+|---|---|---|---|
+| T4 | 1280x720 @ 60 fps, 6.0 Mbps | 57 / 73 ms | 0 of 14 |
+| T0 | 480x270 @ 30 fps, 0.48 Mbps | 59 / 59 ms | 0 of 11 |
+
+About 22 ms of that is input -> game -> capture -> encode -> network (the frame's arrival), the rest is the jitter buffer, decoding and display. Within the README's 30-150 ms.
+
+### Broken or open
+- The tier line says "tier –" until the server reports tiers (M7, day 3).
+- The server receives the stats reports but does nothing with them yet (M7).
+- Pointer lock is not used: the game has no mouse-look, so it is not needed.
+
+## Next: Day 3 (adaptive bitrate)
+1. Server side of the "control" channel: read stats, send tier messages.
+2. M7: rule-based ABR controller with hysteresis and hold timers.
+3. Tune tiers; Clumsy scenarios (needs Clumsy installed on the laptop).
