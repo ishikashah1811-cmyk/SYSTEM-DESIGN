@@ -84,7 +84,8 @@ streamlab/
 │   └── results/
 └── docs/
     ├── architecture.png
-    └── demo.mp4
+    ├── demo.mp4
+    └── study-guide.pdf             # how it all works, in simple words
 ```
 
 ---
@@ -147,7 +148,7 @@ Each module has a clear interface so it can be built and tested independently.
 - **Done when:** under Clumsy loss the tier visibly steps down, and recovers after the network is clean for the hold time.
 
 ### M8: Dashboard Overlay (`web/overlay.js`, `web/index.html`)
-- Toggleable overlay (key `F2`) on top of the video.
+- Toggleable overlay (the backquote key, `` ` ``) on top of the video.
 - Live uPlot charts (last 60s): RTT, jitter, loss %, bitrate, FPS, input-to-photon latency. A text readout shows current tier and resolution, and tier-change events appear as markers.
 - Clean dark UI, readable at a glance (the developer is a UI/UX designer, so make it look good).
 - **Done when:** overlay updates in real time without hurting playback performance.
