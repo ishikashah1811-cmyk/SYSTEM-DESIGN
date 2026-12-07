@@ -74,8 +74,19 @@ func TestForwardsToTheGame(t *testing.T) {
 		t.Fatalf("the game got %+v", e)
 	}
 
-	if got := strings.Count(csv.String(), "\n"); got != 4 {
-		t.Fatalf("%d CSV lines, want a header and 3 events:\n%s", got, csv.String())
+	// The flap count goes through, 0 included: the game uses it to make up
+	// for lost presses.
+	r.Handle([]byte(`{"sid":"a","seq":4,"type":"keydown","key":"Space","held":["Space"],"flaps":0,"clientTs":220}`))
+	if e := receive(t, game); e.Flaps == nil || *e.Flaps != 0 {
+		t.Fatalf("flaps = %v, want 0", e.Flaps)
+	}
+	r.Handle([]byte(`{"sid":"a","seq":5,"type":"keyup","key":"Space","held":[],"flaps":7,"clientTs":240}`))
+	if e := receive(t, game); e.Flaps == nil || *e.Flaps != 7 {
+		t.Fatalf("flaps = %v, want 7", e.Flaps)
+	}
+
+	if got := strings.Count(csv.String(), "\n"); got != 6 {
+		t.Fatalf("%d CSV lines, want a header and 5 events:\n%s", got, csv.String())
 	}
 	if !strings.Contains(csv.String(), "a,1,keydown,ArrowLeft,100.5,") {
 		t.Fatalf("CSV:\n%s", csv.String())

@@ -120,12 +120,14 @@ Each module has a clear interface so it can be built and tested independently.
 - Forwards to the game over local UDP `127.0.0.1:9000`.
 - Logs per-event server receive time for analysis.
 - **Interface:** `NewRelay(gameAddr string) *Relay`, `Handle(msg []byte)` (plus `SetLog(w)` for the per-event CSV, server flag `-inputlog`)
-- Event JSON: `{"sid", "seq", "type", "key", "held", "x", "y", "button", "clientTs"}`; the relay adds `serverTs`. `key` is the browser's `KeyboardEvent.code`. `held` lists every key held after the event, and the browser repeats it every 100 ms while keys are held, so a lost key-up is fixed by the next message. Events older than one already forwarded (by `seq`, per page load `sid`) are dropped.
-- **Done when:** pressing keys in the browser moves the player in the game.
+- Event JSON: `{"sid", "seq", "type", "key", "held", "x", "y", "button", "flaps", "clientTs"}`; the relay adds `serverTs`. `key` is the browser's `KeyboardEvent.code`. `held` lists every key held after the event, and the browser repeats it every 100 ms while keys are held, so a lost key-up is fixed by the next message. `flaps` is the page's running count of flap presses, so a lost key-down is made up by the next message that arrives. Events older than one already forwarded (by `seq`, per page load `sid`) are dropped.
+- **Done when:** pressing Space in the browser flaps the glider in the game.
 
 ### M5: Test Game (`game/game.py`)
 - Pygame window titled exactly `StreamLab Game`, 1280x720, targets 60 FPS.
-- Visuals: a controllable player square, moving background elements (so compression and loss artifacts are visible), and an on-screen frame counter.
+- The game is **Glide**, a one-button flyer: Space, ArrowUp, W or a left click flaps the glider up, gravity pulls it down, and it flies through gaps in walls that scroll in from the right. Hitting a wall or the floor ends the run; a new one starts after 1s.
+- Visuals: the glider and its trail, scrolling walls and grid (so compression and loss artifacts are visible), the score, and an on-screen frame counter.
+- **Autopilot:** after 5s with no flap the game flies itself, so the stream keeps moving during benchmarks. Any flap hands it back to the player.
 - Listens on UDP `127.0.0.1:9000` for input events (non-blocking).
 - **Latency marker:** on a designated "probe key" press (`P`), a fixed-position high-contrast square (e.g. top-left 64x64) flips color (black <-> white). The client detects this flip in the video to measure input-to-photon latency.
 - **Done when:** playable locally with the keyboard, and reacts to UDP input.
@@ -268,7 +270,7 @@ go run ./cmd/server          # terminal 2
 
 Startup order does not matter: the server keeps restarting ffmpeg until the game window exists. The status line under the video should read `ws: open  ice: connected  input: open  control: open`.
 
-In the browser: click the page, then arrows/WASD move the player, a left click moves it to the mouse, **P** measures input-to-photon latency (or use the overlay's buttons; `?autoprobe=2000` probes every 2s), and **`** (backquote) shows or hides the overlay. Everything is also in the browser console under `streamlab` (for example `streamlab.metrics.latest`, `streamlab.probe.summary()`).
+In the browser: click the page, then Space, ArrowUp, W or a left click flaps the glider, **P** measures input-to-photon latency (or use the overlay's buttons; `?autoprobe=2000` probes every 2s), and **`** (backquote) shows or hides the overlay. Everything is also in the browser console under `streamlab` (for example `streamlab.metrics.latest`, `streamlab.probe.summary()`).
 
 Server flags: `-source test` streams ffmpeg's test pattern instead of the game (`-source x11` captures an X11 screen on Linux), `-codec libx264` encodes on the CPU (no NVIDIA GPU), `-tier T0`..`T4` picks the quality (default T4), `-addr` and `-web` change where the page is served from. Stop with Ctrl+C.
 
@@ -286,7 +288,8 @@ Server flags for day 3: `-mode adaptive|fixed:<tier>`, `-abrlog abr.csv` (every 
 - `gdigrab` captures by window title. Keep the title constant, and don't minimize the game window.
 - Localhost traffic can bypass Clumsy if the filter is wrong. Verify impairment actually takes effect (loss shows in `getStats()`).
 - Disable browser power-saving or throttling of background tabs during benchmarks. Keep the stream tab focused.
-- Input DataChannel must be `ordered: false, maxRetransmits: 0`. Old input is useless.
+- Input DataChannel must be `ordered: false, maxRetransmits: 0`. Old input is useless. A lost message is made up by the next one: it carries the held keys and the flap count.
+- `-netsim` must not wrap the ICE agent's mDNS socket (port 5353): Pion's mDNS reader needs a real `*net.UDPConn`, and with a wrapper it spun forever and the server hung on Ctrl+C.
 - The browser's loss % only counts packets it never got back. NACK retransmissions recover most network loss, so at 8% network loss the reported loss stays under 1% and freezes, not loss, trigger the step downs (measured with `-netsim`).
 
 ---

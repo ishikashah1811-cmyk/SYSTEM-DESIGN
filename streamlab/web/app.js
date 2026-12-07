@@ -95,18 +95,21 @@ function onControl(msg) {
 
 // ---- Input ----
 // The input channel drops late or lost messages rather than resending them,
-// so each event carries every key held down after it, and while any key is
-// held the list is sent again every 100ms: a lost key-up is fixed by the
-// next message.
+// so each message carries the state so far: every key held down, and the
+// number of flaps (Space, ArrowUp, W or a left click) since the page loaded.
+// While any key is held it is sent again every 100ms. A lost message is fixed
+// by the next one: if a key-down is lost, the key-up brings the flap.
 
 const sid = Math.random().toString(36).slice(2, 10); // tells this page load apart from others
 let seq = 0;
+let flaps = 0;
 const held = new Set();
+const FLAP_KEYS = new Set(["Space", "ArrowUp", "KeyW"]);
 
 function sendInput(event) {
   const dc = streamlab.inputChannel;
   if (!dc || dc.readyState !== "open") return false;
-  dc.send(JSON.stringify({ sid, seq: ++seq, ...event, held: [...held], clientTs: performance.now() }));
+  dc.send(JSON.stringify({ sid, seq: ++seq, ...event, held: [...held], flaps, clientTs: performance.now() }));
   return true;
 }
 streamlab.sendInput = sendInput;
@@ -120,6 +123,7 @@ addEventListener("keydown", (e) => {
   if (e.code === "Backquote") return overlay.toggle();
   if (e.code === PROBE_KEY) return void probe.trigger(e.timeStamp); // the probe sends it
   held.add(e.code);
+  if (FLAP_KEYS.has(e.code)) flaps++;
   sendInput({ type: "keydown", key: e.code });
 });
 addEventListener("keyup", (e) => {
@@ -165,7 +169,9 @@ video.addEventListener("mousemove", (e) => {
 for (const type of ["mousedown", "mouseup"]) {
   video.addEventListener(type, (e) => {
     const point = videoPoint(e);
-    if (point) sendInput({ type, button: e.button, ...point });
+    if (!point) return;
+    if (type === "mousedown" && e.button === 0) flaps++; // a left click flaps
+    sendInput({ type, button: e.button, ...point });
   });
 }
 video.addEventListener("contextmenu", (e) => e.preventDefault());

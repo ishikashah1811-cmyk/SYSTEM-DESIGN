@@ -25,7 +25,7 @@ import (
 
 // Event is one input event, as the browser sends it (JSON):
 //
-//	{"sid":"k3j2x9","seq":42,"type":"keydown","key":"ArrowLeft","held":["ArrowLeft"],"clientTs":5123.4}
+//	{"sid":"k3j2x9","seq":42,"type":"keydown","key":"Space","held":["Space"],"flaps":7,"clientTs":5123.4}
 //
 // The relay adds serverTs and sends the same JSON on to the game.
 type Event struct {
@@ -38,6 +38,7 @@ type Event struct {
 	X      *float64 `json:"x,omitempty"`      // mouse position, 0 to 1 across the video
 	Y      *float64 `json:"y,omitempty"`      // mouse position, 0 to 1 down the video
 	Button *int     `json:"button,omitempty"` // mouse button, 0 is the left one
+	Flaps  *int64   `json:"flaps,omitempty"`  // flaps so far in this page load; a lost press is made up by the next event
 
 	ClientTs float64 `json:"clientTs"`           // performance.now() in the browser, in ms
 	ServerTs float64 `json:"serverTs,omitempty"` // when the relay got it: Unix time in ms

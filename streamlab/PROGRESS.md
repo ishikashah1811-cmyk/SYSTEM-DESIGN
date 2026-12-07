@@ -74,6 +74,17 @@ Of that, input -> game -> capture -> encode -> network (until the frame arrives)
 - A switch costs one ffmpeg start (about 120 ms here; gdigrab + NVENC may take longer). If that counts as a freeze on the laptop, starting the new ffmpeg before stopping the old one would hide it.
 - With several browsers, all their reports feed one controller (the encoder is shared).
 
+## Change: new test game, Glide (done)
+
+The developer asked for a one-button flying game instead of the square-and-orbs game. Everything the pipeline needs stays the same: window title, 1280x720 @ 60 fps, UDP input on 9000, the P latency marker, the frame counter.
+
+### Done
+| Part | What | How it was checked |
+|---|---|---|
+| Game | Glide: Space / ArrowUp / W / left click flaps, gravity pulls down, fly through gaps in scrolling walls, score and best score. Autopilot after 5s without a flap | 15 tests (headless); the autopilot flew 20 seeds x 3 frame rates x 120s with no crash |
+| Lost presses | The browser sends a running flap count (`flaps`) in every input message; the game counts new flaps per page load (at most 3 per message), so a lost key-down is made up by the next message. The relay now passes `flaps` through | Relay and game tests; Chromium, 20 Space presses: 20/20 flaps clean, and 20/20 at 30% loss each way although only 13-14 key-downs arrived |
+| Shutdown fix | With `-netsim`, Ctrl+C hung the server: netsim wrapped the mDNS socket, Pion's mDNS reader spun on it and never closed. netsim now leaves port 5353 alone | A test that failed before the fix (server must close within 5s); the e2e runs stop cleanly |
+
 ## Next: Day 4 (benchmarks, docs, demo)
 1. M9: benchmark harness: scenarios.json, run_benchmark.py, the page logs metrics to CSV, plot.py.
 2. Run fixed vs adaptive for the scenarios (with Clumsy on the laptop).

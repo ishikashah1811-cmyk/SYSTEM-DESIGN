@@ -1,12 +1,15 @@
-"""StreamLab test game: the window the server captures and streams.
+"""StreamLab test game: Glide, the window the server captures and streams.
 
-A player square you move with the arrow keys or WASD, over a background that
-is always moving, so that compression and packet loss show up on screen. A
-frame counter in the corner tells frames apart in the stream.
+A one-button flying game. A glider falls under gravity; each flap (Space,
+ArrowUp, W or a left click) throws it upward. Walls with a gap scroll in from
+the right: fly through the gaps for points, hit a wall or the floor and the
+run starts again. The timing makes input delay easy to feel. When nobody has
+flapped for a few seconds an autopilot flies, so the stream always shows the
+same kind of motion (for the benchmarks). A frame counter in the corner tells
+frames apart in the stream.
 
-The browser's keys arrive as JSON over UDP on 127.0.0.1:9000, from the
-server's input relay. A left click in the browser moves the player there.
-Pressing P (in the browser or here) flips the latency
+The browser's input arrives as JSON over UDP on 127.0.0.1:9000, from the
+server's input relay. Pressing P (in the browser or here) flips the latency
 marker, the square in the top-left corner, between black and white: the
 browser times how long the flip takes to show up in the video.
 
@@ -19,7 +22,6 @@ import os
 import random
 import socket
 import sys
-import time
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame  # noqa: E402
@@ -30,90 +32,74 @@ FPS = 60
 
 BACKGROUND = (14, 18, 32)
 GRID = (32, 40, 64)
-PLAYER = (255, 214, 10)
-PLAYER_EDGE = (255, 255, 255)
 TEXT = (230, 236, 245)
-ORB_COLORS = [(255, 89, 94), (138, 201, 38), (25, 130, 196), (106, 76, 147), (255, 146, 76), (54, 214, 231)]
+DIM_TEXT = (140, 152, 176)
+GLIDER = (54, 214, 231)
+GLIDER_EDGE = (255, 255, 255)
+TRAIL = (54, 214, 231)
+WALL = (106, 76, 147)
+WALL_EDGE = (176, 140, 230)
+WALL_CAP = (255, 146, 76)
+CRASH = (255, 89, 94)
 
-PLAYER_SIZE = 48
-PLAYER_SPEED = 420  # pixels per second
+# The glider. Distances are pixels, times are seconds.
+GLIDER_X = 320  # it stays at this x; the world moves past it
+GLIDER_R = 18  # its size, for hitting things
+GRAVITY = 2200  # pixels per second, per second
+FLAP_SPEED = 600  # a flap sets the speed to this, upward
+MAX_FALL = 900  # falling speed limit
+
+# The walls.
+SPEED = 280  # how fast the world scrolls left
+WALL_W = 90
+GAP = 230  # the opening's height
+WALL_SPACING = 420  # from one wall's left edge to the next one's
+GAP_MIN, GAP_MAX = 150, HEIGHT - 150  # where an opening's centre can be
+GAP_SHIFT = 180  # an opening is at most this much higher or lower than the one before
+
+CRASH_TIME = 1.0  # after a crash, the run starts again this much later
+AUTOPILOT_AFTER = 5.0  # the autopilot flies after this long without a flap
 GRID_STEP = 40
-GRID_SPEED = (60, 35)  # pixels per second, x and y
 
-# Keys that move the player, by direction.
-KEYS = {
-    "left": (pygame.K_LEFT, pygame.K_a),
-    "right": (pygame.K_RIGHT, pygame.K_d),
-    "up": (pygame.K_UP, pygame.K_w),
-    "down": (pygame.K_DOWN, pygame.K_s),
-}
-# The same keys as the browser names them (KeyboardEvent.code).
-CODES = {
-    "ArrowLeft": "left", "KeyA": "left",
-    "ArrowRight": "right", "KeyD": "right",
-    "ArrowUp": "up", "KeyW": "up",
-    "ArrowDown": "down", "KeyS": "down",
-}
+# Keys that flap, as the browser names them (KeyboardEvent.code), and here.
+FLAP_CODES = {"Space", "ArrowUp", "KeyW"}
+FLAP_KEYS = (pygame.K_SPACE, pygame.K_UP, pygame.K_w)
 
-INPUT_ADDR = ("127.0.0.1", 9000)  # where the server's input relay sends key presses
+INPUT_ADDR = ("127.0.0.1", 9000)  # where the server's input relay sends the browser's input
 PROBE_KEY = "KeyP"  # flips the latency marker
-# Keys from the browser are let go if nothing arrives for this long. The
-# browser repeats the held keys every 100ms, so this only happens when a
-# key-up was lost on the way or the browser went away.
-REMOTE_TIMEOUT = 0.5  # seconds
+# Each browser message carries the page's flap count so far, so a lost
+# message is made up for by the next one. A count far ahead of the last one
+# seen (the game restarted while the page stayed open) gives at most this
+# many flaps.
+MAX_CATCH_UP = 3
 
 MARKER_SIZE = 64  # the latency marker: a square in the top-left corner
 MARKER_COLORS = ((0, 0, 0), (255, 255, 255))  # black, then white after a flip
 
 
-class Orb:
-    """A circle bouncing around the screen."""
-
-    def __init__(self, rng):
-        self.r = rng.randint(18, 46)
-        self.x = rng.uniform(self.r, WIDTH - self.r)
-        self.y = rng.uniform(self.r, HEIGHT - self.r)
-        angle = rng.uniform(0, 2 * math.pi)
-        speed = rng.uniform(120, 320)
-        self.vx, self.vy = speed * math.cos(angle), speed * math.sin(angle)
-        self.color = rng.choice(ORB_COLORS)
-
-    def update(self, dt):
-        self.x += self.vx * dt
-        self.y += self.vy * dt
-        if not self.r <= self.x <= WIDTH - self.r:
-            self.vx = -self.vx
-            self.x = min(max(self.x, self.r), WIDTH - self.r)
-        if not self.r <= self.y <= HEIGHT - self.r:
-            self.vy = -self.vy
-            self.y = min(max(self.y, self.r), HEIGHT - self.r)
-
-
 class RemoteInput:
-    """Key presses from the browser, arriving over UDP from the server.
+    """Input from the browser, arriving over UDP from the server.
 
-    Each event carries every key held down after it ("held"), so the player
-    moves by the newest event alone: a lost key-up is fixed by the next
-    event.
+    The input channel never resends, so the browser puts its running flap
+    count in every message: if the key-down is lost, the key-up right after
+    it brings the same count, and the flap still happens.
     """
 
     def __init__(self, addr=INPUT_ADDR):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(addr)
         self.sock.setblocking(False)  # the game never waits for input
-        self.held = set()  # directions held in the browser
-        self.last = 0.0  # when the newest "held" arrived
         self.events = 0
-        self.clicks = []  # left clicks in the last poll: (x, y), each 0 to 1 across the picture
+        self.flaps_total = 0
+        self.counts = {}  # page load (sid) -> the highest flap count seen
 
     @property
     def port(self):
         return self.sock.getsockname()[1]
 
-    def poll(self, now):
-        """Read every event that has arrived; return how many probe-key presses there were."""
-        probes = 0
-        self.clicks = []
+    def poll(self):
+        """Read every message that has arrived; return (probe-key presses, flaps)."""
+        probes = flaps = 0
         while True:
             try:
                 data = self.sock.recv(4096)
@@ -128,88 +114,198 @@ class RemoteInput:
             if not isinstance(event, dict):
                 continue
             self.events += 1
-            if event.get("held") is not None:
-                self.held = {CODES[c] for c in event["held"] if c in CODES}
-                self.last = now
             if event.get("type") == "keydown" and event.get("key") == PROBE_KEY:
                 probes += 1
-            if event.get("type") == "mousedown" and event.get("button") == 0:
-                x, y = event.get("x"), event.get("y")
-                if isinstance(x, (int, float)) and isinstance(y, (int, float)):
-                    self.clicks.append((min(max(x, 0), 1), min(max(y, 0), 1)))
-        if self.held and now - self.last > REMOTE_TIMEOUT:
-            self.held = set()
-        return probes
+            flaps += self._flaps(event)
+        self.flaps_total += flaps
+        return probes, flaps
+
+    def _flaps(self, event):
+        count = event.get("flaps")
+        if count is None:  # a client that does not count: each press is a flap
+            pressed = event.get("type") == "keydown" and event.get("key") in FLAP_CODES
+            clicked = event.get("type") == "mousedown" and event.get("button") == 0
+            return 1 if pressed or clicked else 0
+        if not isinstance(count, int) or isinstance(count, bool):
+            return 0
+        sid = str(event.get("sid", ""))
+        if sid not in self.counts:
+            self.counts[sid] = max(count - 1, 0)  # a page seen for the first time: at most one flap
+        new = count - self.counts[sid]
+        if new <= 0:
+            return 0
+        self.counts[sid] = count
+        return min(new, MAX_CATCH_UP)
 
     def close(self):
         self.sock.close()
+
+
+class Wall:
+    """A wall with an opening, centred at gap_y."""
+
+    def __init__(self, x, gap_y):
+        self.x = float(x)
+        self.gap_y = gap_y
+        self.passed = False
+
+    @property
+    def gap_top(self):
+        return self.gap_y - GAP / 2
+
+    @property
+    def gap_bottom(self):
+        return self.gap_y + GAP / 2
 
 
 class Game:
     """The game state. update() moves things on; draw() paints a frame."""
 
     def __init__(self, seed=1):
-        rng = random.Random(seed)  # same background every run
-        self.orbs = [Orb(rng) for _ in range(12)]
-        self.player = pygame.Rect(0, 0, PLAYER_SIZE, PLAYER_SIZE)
-        self.player.center = (WIDTH // 2, HEIGHT // 2)
-        self.px, self.py = float(self.player.x), float(self.player.y)
+        self.rng = random.Random(seed)  # the same walls every run
         self.time = 0.0
         self.frame = 0
-        self.held = set()  # directions being held: "left", "right", "up", "down"
         self.marker = 0  # the latency marker's colour: 0 black, 1 white
+        self.last_flap = -math.inf  # when a person last flapped
+        self.best = 0
+        self.crashes = 0
+        self.big_font = None
+        self.reset()
+
+    def reset(self):
+        self.y = HEIGHT / 2
+        self.vy = 0.0
+        self.score = 0
+        self.crashed_at = None
+        self.trail = []  # where the glider was, for the streak behind it
+        self.walls = []
+        self.last_gap = HEIGHT / 2
+        self.add_walls(WIDTH + 100)
+
+    def add_walls(self, start):
+        """Add walls from x = start until there is one beyond the right edge."""
+        x = self.walls[-1].x + WALL_SPACING if self.walls else start
+        while x < WIDTH + WALL_SPACING:
+            lo = max(GAP_MIN, self.last_gap - GAP_SHIFT)
+            hi = min(GAP_MAX, self.last_gap + GAP_SHIFT)
+            self.last_gap = self.rng.uniform(lo, hi)
+            self.walls.append(Wall(x, self.last_gap))
+            x += WALL_SPACING
+
+    @property
+    def crashed(self):
+        return self.crashed_at is not None
+
+    @property
+    def autopilot(self):
+        return self.time - self.last_flap >= AUTOPILOT_AFTER
+
+    def flap(self, person=True):
+        if person:
+            self.last_flap = self.time
+        if not self.crashed:
+            self.vy = -FLAP_SPEED
+
+    def next_wall(self):
+        """The first wall the glider has not got past yet."""
+        for w in self.walls:
+            if w.x + WALL_W > GLIDER_X - GLIDER_R:
+                return w
+        return None
+
+    def fly_by_itself(self):
+        # Flap whenever it is falling and below the middle of the next opening.
+        w = self.next_wall()
+        target = w.gap_y if w else HEIGHT / 2
+        if self.vy > 0 and self.y > target + 20:
+            self.flap(person=False)
 
     def update(self, dt):
         self.time += dt
-        dx = ("right" in self.held) - ("left" in self.held)
-        dy = ("down" in self.held) - ("up" in self.held)
-        if dx and dy:  # same speed diagonally
-            dx, dy = dx / math.sqrt(2), dy / math.sqrt(2)
-        self.px = min(max(self.px + dx * PLAYER_SPEED * dt, 0), WIDTH - PLAYER_SIZE)
-        self.py = min(max(self.py + dy * PLAYER_SPEED * dt, 0), HEIGHT - PLAYER_SIZE)
-        self.player.topleft = (round(self.px), round(self.py))
-        for orb in self.orbs:
-            orb.update(dt)
+        if self.crashed:
+            if self.time - self.crashed_at >= CRASH_TIME:
+                self.reset()
+            return
+        if self.autopilot:
+            self.fly_by_itself()
+        self.vy = min(self.vy + GRAVITY * dt, MAX_FALL)
+        self.y += self.vy * dt
+        if self.y < GLIDER_R:  # the ceiling stops it, without a crash
+            self.y, self.vy = GLIDER_R, max(self.vy, 0)
+        step = SPEED * dt
+        for w in self.walls:
+            w.x -= step
+        self.walls = [w for w in self.walls if w.x + WALL_W > 0]
+        self.add_walls(WIDTH)
+        self.trail = [(x - step, y) for x, y in self.trail[-13:]] + [(GLIDER_X, self.y)]
+        for w in self.walls:
+            if not w.passed and w.x + WALL_W < GLIDER_X - GLIDER_R:
+                w.passed = True
+                self.score += 1
+                self.best = max(self.best, self.score)
+        if self.y + GLIDER_R >= HEIGHT or any(self.hits(w) for w in self.walls):
+            self.crashed_at = self.time
+            self.crashes += 1
+
+    def hits(self, w):
+        if GLIDER_X + GLIDER_R <= w.x or GLIDER_X - GLIDER_R >= w.x + WALL_W:
+            return False
+        return self.y - GLIDER_R < w.gap_top or self.y + GLIDER_R > w.gap_bottom
 
     def draw(self, screen, font, fps):
+        if self.big_font is None:
+            self.big_font = pygame.font.Font(None, 96)
         screen.fill(BACKGROUND)
-        # A grid scrolling diagonally: fine detail that shows blocky compression.
-        ox = int(self.time * GRID_SPEED[0]) % GRID_STEP
-        oy = int(self.time * GRID_SPEED[1]) % GRID_STEP
-        for x in range(ox - GRID_STEP, WIDTH, GRID_STEP):
+        # A grid scrolling at half the walls' speed: fine detail that shows
+        # blocky compression, and depth.
+        ox = -int(self.time * SPEED / 2) % GRID_STEP
+        for x in range(ox, WIDTH, GRID_STEP):
             pygame.draw.line(screen, GRID, (x, 0), (x, HEIGHT))
-        for y in range(oy - GRID_STEP, HEIGHT, GRID_STEP):
+        for y in range(0, HEIGHT, GRID_STEP):
             pygame.draw.line(screen, GRID, (0, y), (WIDTH, y))
-        # A sweeping hand, one turn every 4 seconds: shows stutter and dropped frames.
-        cx, cy = WIDTH // 2, HEIGHT // 2
-        angle = self.time * math.pi / 2
-        end = (cx + 300 * math.cos(angle), cy + 300 * math.sin(angle))
-        pygame.draw.line(screen, (70, 86, 130), (cx, cy), end, 6)
-        for orb in self.orbs:
-            pygame.draw.circle(screen, orb.color, (round(orb.x), round(orb.y)), orb.r)
-        pygame.draw.rect(screen, PLAYER, self.player, border_radius=6)
-        pygame.draw.rect(screen, PLAYER_EDGE, self.player, width=3, border_radius=6)
+        for w in self.walls:
+            x = round(w.x)
+            top = pygame.Rect(x, -10, WALL_W, round(w.gap_top) + 10)
+            bottom = pygame.Rect(x, round(w.gap_bottom), WALL_W, HEIGHT - round(w.gap_bottom) + 10)
+            for r in (top, bottom):
+                pygame.draw.rect(screen, WALL, r, border_radius=8)
+                pygame.draw.rect(screen, WALL_EDGE, r, width=3, border_radius=8)
+            pygame.draw.rect(screen, WALL_CAP, (x - 6, round(w.gap_top) - 10, WALL_W + 12, 10), border_radius=4)
+            pygame.draw.rect(screen, WALL_CAP, (x - 6, round(w.gap_bottom), WALL_W + 12, 10), border_radius=4)
+        # The streak behind the glider.
+        n = len(self.trail)
+        for i, (x, y) in enumerate(self.trail[:-1]):
+            k = (i + 1) / n
+            color = [round(b + (t - b) * k * 0.6) for b, t in zip(BACKGROUND, TRAIL)]
+            pygame.draw.circle(screen, color, (round(x), round(y)), max(2, round(GLIDER_R * 0.55 * k)))
+        self.draw_glider(screen)
+        if self.crashed:
+            t = self.time - self.crashed_at
+            pygame.draw.circle(screen, CRASH, (GLIDER_X, round(self.y)), round(GLIDER_R + 120 * t), width=4)
+        score = self.big_font.render(str(self.score), True, TEXT)
+        screen.blit(score, ((WIDTH - score.get_width()) // 2, 24))
         # Bottom-left: the top-left has the latency marker, and the browser's
         # overlay covers the top-right.
         label = font.render(f"frame {self.frame:06d}   {fps:4.1f} fps", True, TEXT)
         screen.blit(label, (20, HEIGHT - label.get_height() - 14))
+        status = "autopilot: press Space to play" if self.autopilot else f"best {self.best}"
+        note = font.render(status, True, DIM_TEXT)
+        screen.blit(note, (WIDTH - note.get_width() - 20, HEIGHT - note.get_height() - 14))
         # The latency marker goes last, so nothing ever covers it.
         pygame.draw.rect(screen, MARKER_COLORS[self.marker], (0, 0, MARKER_SIZE, MARKER_SIZE))
         self.frame += 1
 
-    def move_player_to(self, x, y):
-        """Centre the player on (x, y), each 0 to 1 across the screen."""
-        self.px = min(max(x * WIDTH - PLAYER_SIZE / 2, 0), WIDTH - PLAYER_SIZE)
-        self.py = min(max(y * HEIGHT - PLAYER_SIZE / 2, 0), HEIGHT - PLAYER_SIZE)
-        self.player.topleft = (round(self.px), round(self.py))
+    def draw_glider(self, screen):
+        # A dart pointing where it is going: up when rising, down when falling.
+        angle = math.radians(max(-35, min(50, self.vy / MAX_FALL * 50)))
+        shape = [(26, 0), (-16, -15), (-7, 0), (-16, 15)]
+        c, s = math.cos(angle), math.sin(angle)
+        points = [(GLIDER_X + x * c - y * s, self.y + x * s + y * c) for x, y in shape]
+        pygame.draw.polygon(screen, GLIDER, points)
+        pygame.draw.polygon(screen, GLIDER_EDGE, points, width=2)
 
     def flip_marker(self):
         self.marker = 1 - self.marker
-
-
-def held_from_keyboard(pressed):
-    """The directions held down on the keyboard."""
-    return {d for d, keys in KEYS.items() if any(pressed[k] for k in keys)}
 
 
 def make_window():
@@ -252,16 +348,19 @@ def main(argv=None):
                 running = False
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_p:
                 game.flip_marker()
-        game.held = held_from_keyboard(pygame.key.get_pressed())
+            elif event.type == pygame.KEYDOWN and event.key in FLAP_KEYS:
+                game.flap()
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                game.flap()
         if remote:
             had_input = remote.events > 0
-            for _ in range(remote.poll(time.monotonic())):
+            probes, flaps = remote.poll()
+            for _ in range(probes):
                 game.flip_marker()
+            if flaps:
+                game.flap()  # several in one frame are one flap
             if not had_input and remote.events:
                 print("game: input is arriving from the browser", flush=True)
-            game.held |= remote.held
-            for x, y in remote.clicks:
-                game.move_player_to(x, y)
         game.update(dt)
         game.draw(screen, font, clock.get_fps())
         pygame.display.flip()
@@ -270,7 +369,8 @@ def main(argv=None):
     if args.screenshot:
         pygame.image.save(screen, args.screenshot)
     if remote:
-        print(f"game: {remote.events} input events from the browser", flush=True)
+        print(f"game: {remote.events} input events and {remote.flaps_total} flaps from the browser; "
+              f"best score {game.best}", flush=True)
         remote.close()
     pygame.quit()
 
