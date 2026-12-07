@@ -2,11 +2,13 @@ package signaling
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +18,8 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
+	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/abr"
+	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/encoder"
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/input"
 	"github.com/ishikashah1811-cmyk/SYSTEM-DESIGN/streamlab/internal/media"
 )
@@ -120,6 +124,133 @@ func TestInputReachesTheGame(t *testing.T) {
 	t.Logf("the game got %s", buf[:n])
 }
 
+// TestABRSwitchesTier runs the whole adaptive loop with the real ffmpeg:
+// the browser reports heavy loss, the controller steps the encoder down two
+// tiers, the browser is told, and the video carries on.
+func TestABRSwitchesTier(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg is not installed")
+	}
+	pipe := media.NewPipeline(0)
+	if err := pipe.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pipe.Close)
+	enc := encoder.NewManager(encoder.Config{
+		Source: encoder.SourceTest,
+		Codec:  "libx264",
+		Output: fmt.Sprintf("rtp://127.0.0.1:%d", pipe.Port()),
+		Log:    io.Discard,
+	})
+	start, _ := encoder.TierByName("T3")
+	if err := enc.Start(start); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(enc.Stop)
+	ctrl := abr.NewController(enc, abr.Mode{Adaptive: true})
+	srv := NewServer(Config{WebDir: t.TempDir(), LoopbackOnly: true}, pipe, nil, ctrl)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() { srv.Close(); ts.Close() })
+
+	b := dial(t, ts)
+	var control *webrtc.DataChannel
+	select {
+	case control = <-b.channels["control"]:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the control channel did not open")
+	}
+	if m := nextTier(t, b); m.Name != "T3" || m.Mode != "adaptive" || m.Width != 1280 {
+		t.Fatalf("first tier message %+v, want T3", m)
+	}
+	for range abr.Window {
+		control.SendText(`{"type":"stats","rtt":3,"loss":15,"kbps":3000,"fps":60,"w":1280,"h":720,"freezes":0}`)
+	}
+	m := nextTier(t, b)
+	if m.Name != "T1" || m.Width != 640 || !strings.Contains(m.Reason, "loss 15.0% > 10%") {
+		t.Fatalf("tier message %+v, want T1 after heavy loss", m)
+	}
+	if got := enc.CurrentTier().Name; got != "T1" {
+		t.Fatalf("encoder at %s, want T1", got)
+	}
+	// The video carries on from the new ffmpeg.
+	before := pipe.Stats().Streams
+	waitFor(t, "the new ffmpeg's video", func() bool { return pipe.Stats().Streams > before })
+	drainVideo(b)
+	select {
+	case <-b.video:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no video after the switch")
+	}
+	t.Logf("switched: %s (%s)", m.Name, m.Reason)
+}
+
+func nextTier(t *testing.T, b *browser) tierMessage {
+	t.Helper()
+	select {
+	case raw := <-b.control:
+		var m tierMessage
+		if err := json.Unmarshal(raw, &m); err != nil || m.Type != "tier" {
+			t.Fatalf("control message %s (%v)", raw, err)
+		}
+		return m
+	case <-time.After(10 * time.Second):
+		t.Fatal("no tier message")
+	}
+	panic("unreachable")
+}
+
+func drainVideo(b *browser) {
+	for {
+		select {
+		case <-b.video:
+		default:
+			return
+		}
+	}
+}
+
+// TestICEPort checks every browser's WebRTC traffic uses the one UDP port,
+// which Clumsy can then filter on.
+func TestICEPort(t *testing.T) {
+	probe, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probe.LocalAddr().(*net.UDPAddr).Port
+	probe.Close() // a free port, for the server
+
+	pipe := media.NewPipeline(0)
+	if err := pipe.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pipe.Close)
+	srv := NewServer(Config{WebDir: t.TempDir(), LoopbackOnly: true, ICEPort: port}, pipe, nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() { srv.Close(); ts.Close() })
+
+	a, b := dial(t, ts), dial(t, ts)
+	for _, br := range []*browser{a, b} {
+		select {
+		case <-br.connected:
+		case <-time.After(10 * time.Second):
+			t.Fatal("ICE did not reach connected")
+		}
+	}
+	// The candidates come after the offer (trickle ICE); the server's own
+	// side of the connection is what matters, so check the selected pair.
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	for sess := range srv.sessions {
+		pair, err := sess.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+		if err != nil || pair == nil {
+			t.Fatalf("no selected pair: %v", err)
+		}
+		if int(pair.Local.Port) != port {
+			t.Fatalf("server side uses port %d, want %d", pair.Local.Port, port)
+		}
+	}
+}
+
 func TestServesTheClient(t *testing.T) {
 	_, _, ts := start(t, nil)
 	resp, err := http.Get(ts.URL + "/")
@@ -155,7 +286,9 @@ type browser struct {
 	ws        *websocket.Conn
 	connected chan struct{}
 	channels  map[string]chan *webrtc.DataChannel
+	control   chan []byte // messages from the server on "control"
 	video     chan *rtp.Packet
+	offer     chan string // the server's offer SDP
 }
 
 func dial(t *testing.T, ts *httptest.Server) *browser {
@@ -179,7 +312,9 @@ func dial(t *testing.T, ts *httptest.Server) *browser {
 		ws:        ws,
 		connected: make(chan struct{}),
 		channels:  map[string]chan *webrtc.DataChannel{"input": make(chan *webrtc.DataChannel, 1), "control": make(chan *webrtc.DataChannel, 1)},
+		control:   make(chan []byte, 100),
 		video:     make(chan *rtp.Packet, 100),
+		offer:     make(chan string, 1),
 	}
 	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
 		if s == webrtc.PeerConnectionStateConnected {
@@ -188,6 +323,14 @@ func dial(t *testing.T, ts *httptest.Server) *browser {
 	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		dc.OnOpen(func() { b.channels[dc.Label()] <- dc })
+		if dc.Label() == "control" {
+			dc.OnMessage(func(m webrtc.DataChannelMessage) {
+				if !m.IsString {
+					panic("a binary message on control: browsers get it as an ArrayBuffer, not text")
+				}
+				b.control <- m.Data
+			})
+		}
 	})
 	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		for {
@@ -222,6 +365,7 @@ func dial(t *testing.T, ts *httptest.Server) *browser {
 			}
 			switch m.Type {
 			case "offer":
+				b.offer <- m.SDP
 				if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: m.SDP}); err != nil {
 					t.Errorf("setting the offer: %v", err)
 					return

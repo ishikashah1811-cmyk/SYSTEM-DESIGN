@@ -142,7 +142,8 @@ Each module has a clear interface so it can be built and tested independently.
 - Maintains a current tier and decides step up / step down (see section 6).
 - On decision: calls `encoder.Restart(newTier)`, notifies the client over `control` (so the overlay shows the tier), and logs the event.
 - Includes a **mode switch**: `adaptive` | `fixed:<tier>` for benchmarking.
-- **Interface:** `NewController(enc *encoder.Manager, mode Mode) *Controller`, `OnStats(s ClientStats)`
+- **Interface:** `NewController(enc *encoder.Manager, mode Mode) *Controller`, `OnStats(s ClientStats)` (plus `ParseMode`, `OnTierChange(f)` which the signaling server uses to tell every browser, `Tier()`, and `SetLog(w)` for a per-report decision CSV, server flag `-abrlog`). Server flag `-mode adaptive` (default) or `-mode fixed:T4` / `fixed:high` / `fixed:low`.
+- After a tier change the next 2 reports are skipped: they still cover the old tier and the switch itself, which can show as a short freeze and must not trigger another step down.
 - **Done when:** under Clumsy loss the tier visibly steps down, and recovers after the network is clean for the hold time.
 
 ### M8: Dashboard Overlay (`web/overlay.js`, `web/index.html`)
@@ -184,9 +185,9 @@ Modules: M4, M5 (complete), M6, M8
 
 ### Day 3: Adaptive bitrate
 Modules: M2 (tiers), M3 (continuity across restarts), M7
-- [ ] Define tiers in M2 and make restart seamless (continuous RTP seq/timestamps, keyframe on restart).
-- [ ] `control` channel: client -> server stats every 1s, server -> client tier notifications.
-- [ ] M7: rule-based controller with hysteresis and hold timers.
+- [x] Define tiers in M2 and make restart seamless (continuous RTP seq/timestamps, keyframe on restart).
+- [x] `control` channel: client -> server stats every 1s, server -> client tier notifications.
+- [x] M7: rule-based controller with hysteresis and hold timers.
 - [ ] Test with Clumsy: 3% loss, 8% loss, 100ms delay, bandwidth throttle.
 - **Acceptance:** stream degrades gracefully under impairment and recovers when it is removed, with no permanent freeze. If live restart proves unstable, fall back to a simpler 3-tier version and note it.
 
@@ -271,7 +272,9 @@ In the browser: click the page, then arrows/WASD move the player, a left click m
 
 Server flags: `-source test` streams ffmpeg's test pattern instead of the game (`-source x11` captures an X11 screen on Linux), `-codec libx264` encodes on the CPU (no NVIDIA GPU), `-tier T0`..`T4` picks the quality (default T4), `-addr` and `-web` change where the page is served from. Stop with Ctrl+C.
 
-**Clumsy usage:** filter `udp and (outbound or inbound)` scoped to the WebRTC ports (or `ip.DstAddr == 127.0.0.1`), then enable Lag / Drop / Throttle as per the scenario. Note: since traffic is on localhost, make sure Clumsy's filter actually matches the WebRTC UDP traffic (check ports in Chrome's `chrome://webrtc-internals`).
+Server flags for day 3: `-mode adaptive|fixed:<tier>`, `-abrlog abr.csv` (every ABR decision), `-iceport 50000` (the one UDP port all WebRTC traffic uses), `-netsim "loss=8"` (a built-in bad network, changeable while running with `curl -d "loss=0" http://localhost:8080/netsim`; a development aid and a fallback if Clumsy cannot catch the traffic).
+
+**Clumsy usage:** all WebRTC traffic uses UDP port 50000, so use the filter `udp.SrcPort == 50000 or udp.DstPort == 50000`, then enable Lag / Drop / Bandwidth as per the scenario (tick both Inbound and Outbound). Note: since traffic is on localhost, make sure Clumsy's filter actually matches the WebRTC UDP traffic (check ports in Chrome's `chrome://webrtc-internals`).
 
 ---
 
@@ -284,6 +287,7 @@ Server flags: `-source test` streams ffmpeg's test pattern instead of the game (
 - Localhost traffic can bypass Clumsy if the filter is wrong. Verify impairment actually takes effect (loss shows in `getStats()`).
 - Disable browser power-saving or throttling of background tabs during benchmarks. Keep the stream tab focused.
 - Input DataChannel must be `ordered: false, maxRetransmits: 0`. Old input is useless.
+- The browser's loss % only counts packets it never got back. NACK retransmissions recover most network loss, so at 8% network loss the reported loss stays under 1% and freezes, not loss, trigger the step downs (measured with `-netsim`).
 
 ---
 

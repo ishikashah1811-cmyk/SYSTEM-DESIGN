@@ -43,7 +43,38 @@ Of that, input -> game -> capture -> encode -> network (until the frame arrives)
 - The server receives the stats reports but does nothing with them yet (M7).
 - Pointer lock is not used: the game has no mouse-look, so it is not needed.
 
-## Next: Day 3 (adaptive bitrate)
-1. Server side of the "control" channel: read stats, send tier messages.
-2. M7: rule-based ABR controller with hysteresis and hold timers.
-3. Tune tiers; Clumsy scenarios (needs Clumsy installed on the laptop).
+## Day 3: adaptive bitrate (done here; Clumsy check on the laptop to do)
+
+**Acceptance:** the stream degrades gracefully under impairment and recovers when it is removed, with no permanent freeze. Checked here with real packet loss from the built-in network simulator (`-netsim`), the real game on Xvfb and Chromium. Still to check on the laptop with Clumsy.
+
+### Done
+| Part | What | How it was checked |
+|---|---|---|
+| M7 | `internal/abr`: rules of README section 6 on the last 3 reports (averaged loss and RTT, freezes), 5s between changes, 10s stable before a step up, 15s no step up after a step down; skips the 2 reports after a change; `adaptive` / `fixed:<tier>` modes; decision CSV (`-abrlog`) | 12 tests with a fake clock and encoder |
+| control channel | Browser -> server stats every 1s go to the controller; server -> browser `{"type":"tier",...}` on open and on every change, shown in the overlay with markers | Test with real ffmpeg: 15% loss reports -> T3 to T1, the browser is told, video carries on. A test makes sure the messages are text (they were binary at first, which browsers cannot parse) |
+| Fixed WebRTC port | All WebRTC traffic on UDP 50000 (`-iceport`), so Clumsy can filter on one port | Test: two browsers, both on the one port |
+| netsim | `internal/netsim`: the server's WebRTC socket drops (both ways) and delays (sent) packets; change it at /netsim while running. A development aid; benchmarks still use Clumsy | 5 tests |
+| Seamless switch | Sequence numbers and timestamps already continuous (M3); each new ffmpeg starts with SPS/PPS/IDR (M2) | Chromium: largest frame gap at a switch about 120 ms (normal about 50 ms), no freeze counted |
+
+### Measured here: 8% loss each way, then clean (Chromium, libx264, Xvfb)
+| Time | Network | Tier | Why |
+|---|---|---|---|
+| 0-11s | clean | T4 (6 Mbps) | |
+| +12s | 8% loss | T3 | 1 freeze in the last 3s |
+| +20s | 8% loss | T2 | 2 freezes |
+| +25s | 8% loss | T1 | 1 freeze |
+| +37s | 8% loss | T0 (0.5 Mbps) | 1 freeze |
+| +52s | clean since +46s | T1 | clean, 15s after the last step down |
+| +63s, +74s, +84s | clean | T2, T3, T4 | one tier per 10s |
+
+6 freezes in total, all during the loss; none after it. Reported loss stayed at 0-0.3%: NACK retransmissions recovered nearly all lost packets, so the freeze rule did the stepping down, not the loss rule.
+
+### Broken or open
+- Clumsy not tried yet (laptop). If it does not catch localhost traffic, `-netsim` is the fallback.
+- A switch costs one ffmpeg start (about 120 ms here; gdigrab + NVENC may take longer). If that counts as a freeze on the laptop, starting the new ffmpeg before stopping the old one would hide it.
+- With several browsers, all their reports feed one controller (the encoder is shared).
+
+## Next: Day 4 (benchmarks, docs, demo)
+1. M9: benchmark harness: scenarios.json, run_benchmark.py, the page logs metrics to CSV, plot.py.
+2. Run fixed vs adaptive for the scenarios (with Clumsy on the laptop).
+3. M10: architecture diagram, README results, demo video.

@@ -57,7 +57,9 @@ function connect() {
     streamlab[dc.label + "Channel"] = dc; // streamlab.inputChannel, streamlab.controlChannel
     dc.onopen = () => { state[dc.label] = "open"; showStatus(); };
     dc.onclose = () => { state[dc.label] = "closed"; showStatus(); };
-    if (dc.label === "control") dc.onmessage = (m) => onControl(JSON.parse(m.data));
+    if (dc.label === "control") {
+      dc.onmessage = (m) => onControl(JSON.parse(typeof m.data === "string" ? m.data : new TextDecoder().decode(m.data)));
+    }
   };
 
   // Handle messages one at a time: a candidate can only be added after the
