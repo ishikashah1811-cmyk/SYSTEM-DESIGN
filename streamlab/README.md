@@ -84,8 +84,7 @@ streamlab/
 │   └── results/
 └── docs/
     ├── architecture.png
-    ├── demo.mp4
-    └── study-guide.pdf             # how it all works, in simple words
+    └── demo.mp4
 ```
 
 ---
