@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -20,6 +21,7 @@ func TestMain(m *testing.M) {
 		out, _ := os.OpenFile(f, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 		fmt.Fprintln(out, "started")
 		out.Close()
+		fmt.Fprintln(os.Stderr, "fake ffmpeg: no window")
 		os.Exit(1)
 	}
 	os.Exit(m.Run())
@@ -101,6 +103,43 @@ func TestStartsFFmpegAgainWhenItExits(t *testing.T) {
 	if after := strings.Count(string(data), "started"); after != starts {
 		t.Fatalf("ffmpeg was started %d more times after Stop", after-starts)
 	}
+}
+
+// TestQuietWhileFailing checks that ffmpeg's messages are shown for the
+// first few failures only, not once a second for as long as the game is
+// not open.
+func TestQuietWhileFailing(t *testing.T) {
+	t.Setenv("FAKE_FFMPEG_LOG", t.TempDir()+"/starts")
+	var out lockedBuffer
+	m := NewManager(Config{FFmpeg: os.Args[0], RetryDelay: 20 * time.Millisecond, Log: &out})
+	if err := m.Start(Highest); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	m.Stop()
+	if got := strings.Count(out.String(), "fake ffmpeg: no window"); got != loudFailures {
+		t.Fatalf("ffmpeg's message shown %d times, want %d", got, loudFailures)
+	}
+	if n := m.failures.Load(); n < 10 {
+		t.Fatalf("%d failures counted in 500ms", n)
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 // TestStreamsH264OverRTP runs the real ffmpeg with the CPU encoder and a

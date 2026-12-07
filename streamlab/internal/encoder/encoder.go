@@ -134,7 +134,19 @@ type Manager struct {
 	changes chan change   // Restart asks the supervisor for a new tier
 	stop    chan struct{} // closed by Stop
 	done    chan struct{} // closed when the supervisor has stopped ffmpeg and returned
+
+	failures atomic.Int32 // ffmpeg exits in a row, each before it ran for StartupTime
 }
+
+// StartupTime is how long ffmpeg must run before it counts as started. An
+// exit before then is a failure to start, such as when the game window is
+// not open, or minimized.
+const StartupTime = 3 * time.Second
+
+// loudFailures is how many failures in a row show all of ffmpeg's messages.
+// After that the messages are hidden, since they are the same every time,
+// and only a short reminder is logged now and then.
+const loudFailures = 3
 
 type change struct {
 	tier Tier
@@ -216,19 +228,57 @@ type process struct {
 // launch starts one ffmpeg process.
 func (m *Manager) launch(t Tier) (*process, error) {
 	p := &process{cmd: exec.Command(m.cfg.FFmpeg, m.cfg.Args(t)...), exited: make(chan struct{})}
-	p.cmd.Stderr = m.cfg.Log // ffmpeg prints the SDP on stdout: SDPFile saves it instead
+	p.cmd.Stderr = ffmpegLog{m} // ffmpeg prints the SDP on stdout: SDPFile saves it instead
 	if err := p.cmd.Start(); err != nil {
 		return nil, fmt.Errorf("encoder: starting ffmpeg: %w", err)
 	}
-	log.Printf("encoder: ffmpeg started at %s (pid %d)", t, p.cmd.Process.Pid)
+	if m.failures.Load() < loudFailures {
+		log.Printf("encoder: ffmpeg started at %s (pid %d)", t, p.cmd.Process.Pid)
+	}
 	go func() {
 		err := p.cmd.Wait()
 		if !p.killing.Load() {
-			log.Printf("encoder: ffmpeg exited on its own (%v); starting it again in %v", err, m.cfg.RetryDelay)
+			m.failed(err)
 		}
 		close(p.exited)
 	}()
+	go func() {
+		select {
+		case <-p.exited:
+		case <-time.After(StartupTime):
+			if m.failures.Swap(0) > loudFailures {
+				log.Print("encoder: ffmpeg is running now")
+			}
+		}
+	}()
 	return p, nil
+}
+
+// failed logs that ffmpeg exited on its own.
+func (m *Manager) failed(err error) {
+	n := m.failures.Add(1)
+	hint := ""
+	if m.cfg.Source == SourceWindow {
+		hint = fmt.Sprintf(" Is the %q window open, and not minimized?", m.cfg.Window)
+	}
+	switch {
+	case n <= loudFailures:
+		log.Printf("encoder: ffmpeg exited on its own (%v); starting it again in %v.%s", err, m.cfg.RetryDelay, hint)
+	case n == loudFailures+1 || n%30 == 0:
+		log.Printf("encoder: ffmpeg keeps exiting (%d times in a row); still trying every %v, without repeating its messages.%s",
+			n, m.cfg.RetryDelay, hint)
+	}
+}
+
+// ffmpegLog passes ffmpeg's messages on to Config.Log, except while ffmpeg
+// keeps failing to start: then they are the same every time.
+type ffmpegLog struct{ m *Manager }
+
+func (w ffmpegLog) Write(b []byte) (int, error) {
+	if w.m.failures.Load() >= loudFailures {
+		return len(b), nil
+	}
+	return w.m.cfg.Log.Write(b)
 }
 
 // supervise watches one ffmpeg process at a time: it replaces it when asked
