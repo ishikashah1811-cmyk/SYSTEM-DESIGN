@@ -1,11 +1,29 @@
-// StreamLab client: connects to the server over WebRTC and plays the video.
+// StreamLab client: connects to the server over WebRTC, plays the video,
+// sends keyboard and mouse input to the game, and runs the metrics, the
+// latency probe and the overlay.
 //
 // The server sends an offer over the WebSocket at /ws; this page answers, and
 // both sides send ICE candidates (the addresses they can be reached at) as
-// they find them. The server opens two DataChannels: "input" and "control".
+// they find them. The server opens two DataChannels: "input" (unordered,
+// never resent) and "control" (reliable: stats to the server, tier changes
+// to the page).
+//
+// Page options: ?autoprobe=2000 probes every 2s from the start, ?overlay=0
+// hides the overlay. Press ` (backquote) to show or hide the overlay.
+//
+// In the browser console, everything is under `streamlab`.
+
+import { Metrics, toReport } from "./metrics.js";
+import { LatencyProbe, PROBE_KEY } from "./latency-probe.js";
+import { Overlay } from "./overlay.js";
 
 const video = document.getElementById("video");
 const statusLine = document.getElementById("status");
+const params = new URLSearchParams(location.search);
+const streamlab = (window.streamlab = {});
+
+// ---- Connection ----
+
 const state = { ws: "connecting", ice: "new", input: "waiting", control: "waiting" };
 
 function showStatus() {
@@ -22,6 +40,7 @@ function connect() {
   const pc = new RTCPeerConnection();
   const ws = new WebSocket(`ws://${location.host}/ws`);
   const send = (msg) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg));
+  streamlab.pc = pc;
 
   pc.ontrack = (e) => {
     video.srcObject = e.streams[0] || new MediaStream([e.track]);
@@ -35,9 +54,10 @@ function connect() {
   };
   pc.ondatachannel = (e) => {
     const dc = e.channel;
-    window[dc.label + "Channel"] = dc; // window.inputChannel, window.controlChannel
+    streamlab[dc.label + "Channel"] = dc; // streamlab.inputChannel, streamlab.controlChannel
     dc.onopen = () => { state[dc.label] = "open"; showStatus(); };
     dc.onclose = () => { state[dc.label] = "closed"; showStatus(); };
+    if (dc.label === "control") dc.onmessage = (m) => onControl(JSON.parse(m.data));
   };
 
   // Handle messages one at a time: a candidate can only be added after the
@@ -60,23 +80,34 @@ function connect() {
 
   ws.onopen = () => { state.ws = "open"; showStatus(); };
   ws.onclose = () => { state.ws = "closed"; showStatus(); pc.close(); };
-  window.pc = pc; // for poking around in the console
+  return pc;
 }
 
-// Keyboard: every key press goes to the game on the "input" channel. That
-// channel drops late or lost messages rather than resending them, so each
-// event carries every key held down after it, and while any key is held the
-// list is sent again every 100ms: a lost key-up is fixed by the next message.
+// Messages from the server on the control channel.
+function onControl(msg) {
+  if (msg.type === "tier") {
+    console.info("tier", msg);
+    overlay.setTier(msg);
+  }
+}
+
+// ---- Input ----
+// The input channel drops late or lost messages rather than resending them,
+// so each event carries every key held down after it, and while any key is
+// held the list is sent again every 100ms: a lost key-up is fixed by the
+// next message.
+
 const sid = Math.random().toString(36).slice(2, 10); // tells this page load apart from others
 let seq = 0;
 const held = new Set();
 
 function sendInput(event) {
-  const dc = window.inputChannel;
-  if (!dc || dc.readyState !== "open") return;
+  const dc = streamlab.inputChannel;
+  if (!dc || dc.readyState !== "open") return false;
   dc.send(JSON.stringify({ sid, seq: ++seq, ...event, held: [...held], clientTs: performance.now() }));
+  return true;
 }
-window.sendInput = sendInput;
+streamlab.sendInput = sendInput;
 
 const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"]);
 addEventListener("keydown", (e) => {
@@ -84,6 +115,8 @@ addEventListener("keydown", (e) => {
   // Auto-repeat adds nothing (held keys are resent anyway), and shortcuts
   // such as Ctrl+R belong to the browser.
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === "Backquote") return overlay.toggle();
+  if (e.code === PROBE_KEY) return void probe.trigger(e.timeStamp); // the probe sends it
   held.add(e.code);
   sendInput({ type: "keydown", key: e.code });
 });
@@ -101,5 +134,67 @@ setInterval(() => {
   if (held.size) sendInput({ type: "state" });
 }, 100);
 
+// Mouse: positions are 0 to 1 across the picture (not counting the black
+// bars when the window's shape differs from the video's).
+function videoPoint(e) {
+  const r = video.getBoundingClientRect();
+  const { videoWidth: vw, videoHeight: vh } = video;
+  if (!vw || !vh) return null;
+  const scale = Math.min(r.width / vw, r.height / vh);
+  const w = vw * scale;
+  const h = vh * scale;
+  const x = (e.clientX - (r.left + (r.width - w) / 2)) / w;
+  const y = (e.clientY - (r.top + (r.height - h) / 2)) / h;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+  return { x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000 };
+}
+
+let moveQueued = null; // at most one mousemove per screen refresh
+video.addEventListener("mousemove", (e) => {
+  const first = moveQueued == null;
+  moveQueued = videoPoint(e);
+  if (first) {
+    requestAnimationFrame(() => {
+      if (moveQueued) sendInput({ type: "mousemove", ...moveQueued });
+      moveQueued = null;
+    });
+  }
+});
+for (const type of ["mousedown", "mouseup"]) {
+  video.addEventListener(type, (e) => {
+    const point = videoPoint(e);
+    if (point) sendInput({ type, button: e.button, ...point });
+  });
+}
+video.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// ---- Metrics, latency probe, overlay ----
+
+const overlay = new Overlay(document.getElementById("overlay"), {
+  onProbe: () => probe.trigger(),
+  onAutoProbe: () => {
+    probe.auto(probe.autoOn ? 0 : 2000);
+    overlay.setProbeSummary(probe.summary(), probe.autoOn);
+  },
+});
+if (params.get("overlay") === "0") overlay.toggle();
+
+const probe = new LatencyProbe(video, () => sendInput({ type: "keydown", key: PROBE_KEY }));
+probe.onResult((r) => overlay.addLatency(r, probe.summary()));
+if (Number(params.get("autoprobe")) > 0) {
+  probe.auto(Number(params.get("autoprobe")));
+  overlay.setProbeSummary(probe.summary(), true);
+}
+
+const pc = connect();
+const metrics = new Metrics(pc);
+metrics.onSample((s) => {
+  overlay.addSample(s);
+  overlay.setProbeSummary(probe.summary(), probe.autoOn);
+  const dc = streamlab.controlChannel;
+  if (dc?.readyState === "open") dc.send(JSON.stringify(toReport(s, probe.summary().medianMs)));
+});
+metrics.start();
+
+Object.assign(streamlab, { metrics, probe, overlay });
 showStatus();
-connect();

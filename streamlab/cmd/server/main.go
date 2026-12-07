@@ -21,7 +21,7 @@ import (
 
 func main() {
 	tierName := flag.String("tier", encoder.Highest.Name, "quality tier to encode at, T0 to T4")
-	source := flag.String("source", encoder.SourceWindow, `"window" to capture the game, "test" for a test pattern`)
+	source := flag.String("source", encoder.SourceWindow, `"window" to capture the game, "test" for a test pattern, "x11" for the X11 screen (Linux)`)
 	codec := flag.String("codec", "h264_nvenc", `"h264_nvenc" (GPU) or "libx264" (CPU)`)
 	addr := flag.String("addr", "127.0.0.1:8080", "where to serve the page")
 	web := flag.String("web", "web", "folder with the browser client")

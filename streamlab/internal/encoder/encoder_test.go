@@ -52,6 +52,14 @@ func TestArgsFollowTheTier(t *testing.T) {
 	}
 }
 
+func TestArgsCaptureX11(t *testing.T) {
+	t.Setenv("DISPLAY", ":99")
+	args := strings.Join(Config{Source: SourceX11}.Args(Highest), " ")
+	if want := "-f x11grab -framerate 60 -draw_mouse 0 -video_size 1280x720 -i :99 "; !strings.Contains(args, want) {
+		t.Errorf("args lack %q:\n%s", want, args)
+	}
+}
+
 func TestTiers(t *testing.T) {
 	for i, tier := range Tiers {
 		if tier.Level != i {

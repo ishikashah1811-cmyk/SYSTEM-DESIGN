@@ -110,6 +110,20 @@ class RemoteInputTest(unittest.TestCase):
         self.assertEqual(self.remote.poll(100.1), 0)
         self.assertEqual(self.remote.events, 3)
 
+    def test_left_click_moves_the_player(self):
+        self.send({"seq": 1, "type": "mousemove", "x": 0.1, "y": 0.1, "held": []},
+                  {"seq": 2, "type": "mousedown", "button": 2, "x": 0.9, "y": 0.9, "held": []},
+                  {"seq": 3, "type": "mousedown", "button": 0, "x": 0.25, "y": 0.75, "held": []})
+        self.remote.poll(100.0)
+        self.assertEqual(self.remote.clicks, [(0.25, 0.75)])
+        g = game.Game()
+        g.move_player_to(*self.remote.clicks[0])
+        self.assertEqual(g.player.center, (320, 540))
+        g.move_player_to(1.0, 0.0)  # kept on screen
+        self.assertEqual(g.player.topright, (1280, 0))
+        self.remote.poll(100.1)
+        self.assertEqual(self.remote.clicks, [])
+
     def test_ignores_garbage(self):
         self.send(b"not json", b"[1, 2]", b'"text"', {"type": "keydown", "key": "ArrowUp", "held": ["ArrowUp"]})
         self.remote.poll(100.0)

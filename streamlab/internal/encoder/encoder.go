@@ -24,6 +24,10 @@ import (
 const (
 	SourceWindow = "window" // capture the game window with gdigrab (Windows)
 	SourceTest   = "test"   // ffmpeg's moving test pattern, for machines without the game
+	// SourceX11 captures the top-left 1280x720 of the X11 display in
+	// $DISPLAY (Linux). It is for testing the game on Linux, such as on a
+	// virtual Xvfb screen where the game window sits at the top-left.
+	SourceX11 = "x11"
 )
 
 // Config says how to run ffmpeg. The zero value of every field means its
@@ -31,7 +35,7 @@ const (
 type Config struct {
 	FFmpeg  string // path to ffmpeg; default "ffmpeg"
 	Window  string // title of the window to capture; default "StreamLab Game"
-	Source  string // SourceWindow (default) or SourceTest
+	Source  string // SourceWindow (default), SourceTest or SourceX11
 	Codec   string // "h264_nvenc" (default) or "libx264", the CPU encoder
 	Output  string // where to send RTP; default "rtp://127.0.0.1:5004"
 	SDPFile string // if set, ffmpeg writes an SDP file here, which ffplay can open
@@ -81,6 +85,13 @@ func (c Config) Args(t Tier) []string {
 	case SourceTest:
 		args = append(args, "-re", "-f", "lavfi", "-i",
 			fmt.Sprintf("testsrc2=size=1280x720:rate=%d", t.FPS))
+	case SourceX11:
+		display := os.Getenv("DISPLAY")
+		if display == "" {
+			display = ":0"
+		}
+		args = append(args, "-f", "x11grab", "-framerate", strconv.Itoa(t.FPS), "-draw_mouse", "0",
+			"-video_size", "1280x720", "-i", display)
 	default:
 		// Capture at the tier's frame rate, without the mouse pointer.
 		args = append(args, "-f", "gdigrab", "-framerate", strconv.Itoa(t.FPS), "-draw_mouse", "0",

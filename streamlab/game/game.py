@@ -5,7 +5,8 @@ is always moving, so that compression and packet loss show up on screen. A
 frame counter in the corner tells frames apart in the stream.
 
 The browser's keys arrive as JSON over UDP on 127.0.0.1:9000, from the
-server's input relay. Pressing P (in the browser or here) flips the latency
+server's input relay. A left click in the browser moves the player there.
+Pressing P (in the browser or here) flips the latency
 marker, the square in the top-left corner, between black and white: the
 browser times how long the flip takes to show up in the video.
 
@@ -103,6 +104,7 @@ class RemoteInput:
         self.held = set()  # directions held in the browser
         self.last = 0.0  # when the newest "held" arrived
         self.events = 0
+        self.clicks = []  # left clicks in the last poll: (x, y), each 0 to 1 across the picture
 
     @property
     def port(self):
@@ -111,6 +113,7 @@ class RemoteInput:
     def poll(self, now):
         """Read every event that has arrived; return how many probe-key presses there were."""
         probes = 0
+        self.clicks = []
         while True:
             try:
                 data = self.sock.recv(4096)
@@ -130,6 +133,10 @@ class RemoteInput:
                 self.last = now
             if event.get("type") == "keydown" and event.get("key") == PROBE_KEY:
                 probes += 1
+            if event.get("type") == "mousedown" and event.get("button") == 0:
+                x, y = event.get("x"), event.get("y")
+                if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                    self.clicks.append((min(max(x, 0), 1), min(max(y, 0), 1)))
         if self.held and now - self.last > REMOTE_TIMEOUT:
             self.held = set()
         return probes
@@ -182,11 +189,19 @@ class Game:
             pygame.draw.circle(screen, orb.color, (round(orb.x), round(orb.y)), orb.r)
         pygame.draw.rect(screen, PLAYER, self.player, border_radius=6)
         pygame.draw.rect(screen, PLAYER_EDGE, self.player, width=3, border_radius=6)
+        # Bottom-left: the top-left has the latency marker, and the browser's
+        # overlay covers the top-right.
         label = font.render(f"frame {self.frame:06d}   {fps:4.1f} fps", True, TEXT)
-        screen.blit(label, (WIDTH - label.get_width() - 20, 16))
+        screen.blit(label, (20, HEIGHT - label.get_height() - 14))
         # The latency marker goes last, so nothing ever covers it.
         pygame.draw.rect(screen, MARKER_COLORS[self.marker], (0, 0, MARKER_SIZE, MARKER_SIZE))
         self.frame += 1
+
+    def move_player_to(self, x, y):
+        """Centre the player on (x, y), each 0 to 1 across the screen."""
+        self.px = min(max(x * WIDTH - PLAYER_SIZE / 2, 0), WIDTH - PLAYER_SIZE)
+        self.py = min(max(y * HEIGHT - PLAYER_SIZE / 2, 0), HEIGHT - PLAYER_SIZE)
+        self.player.topleft = (round(self.px), round(self.py))
 
     def flip_marker(self):
         self.marker = 1 - self.marker
@@ -245,6 +260,8 @@ def main(argv=None):
             if not had_input and remote.events:
                 print("game: input is arriving from the browser", flush=True)
             game.held |= remote.held
+            for x, y in remote.clicks:
+                game.move_player_to(x, y)
         game.update(dt)
         game.draw(screen, font, clock.get_fps())
         pygame.display.flip()

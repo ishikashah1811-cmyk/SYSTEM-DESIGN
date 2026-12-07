@@ -3,16 +3,36 @@
 <head>
 <meta charset="utf-8">
 <title>StreamLab</title>
+<link rel="stylesheet" href="vendor/uPlot.min.css">
 <style>
-  body { margin: 0; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
-  #video { display: block; width: 100vw; max-height: calc(100vh - 32px); background: #000; }
-  #status { padding: 8px 12px; font-family: ui-monospace, monospace; }
+  html, body { height: 100%; }
+  body { margin: 0; display: flex; flex-direction: column; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
+  #stage { position: relative; flex: 1; min-height: 0; }
+  #video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+  #overlay {
+    position: absolute; top: 8px; right: 8px; width: 520px; max-height: calc(100% - 16px); overflow: auto;
+    padding: 8px 10px; border-radius: 8px; background: rgba(8, 10, 18, 0.78); color: #e6e9f0;
+    pointer-events: auto;
+  }
+  #overlay[hidden] { display: none; }
+  #overlay .tier { font-weight: 600; font-size: 14px; margin-bottom: 2px; }
+  #overlay .readout div { font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.5; }
+  #overlay .buttons { margin: 4px 0 6px; }
+  #overlay button { background: #26304a; color: #e6e9f0; border: 1px solid #3b4766; border-radius: 4px; padding: 2px 8px; cursor: pointer; }
+  #overlay .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; }
+  #overlay .label { font-size: 11px; }
+  #overlay .label b { font-weight: 600; float: right; }
+  #status { padding: 6px 12px; font-family: ui-monospace, monospace; }
   .ok { color: #6c6; } .bad { color: #e66; }
 </style>
 </head>
 <body>
-<video id="video" autoplay muted playsinline></video>
+<div id="stage">
+  <video id="video" autoplay muted playsinline></video>
+  <div id="overlay"></div>
+</div>
 <div id="status">connecting...</div>
-<script src="app.js"></script>
+<script src="vendor/uPlot.iife.min.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>
