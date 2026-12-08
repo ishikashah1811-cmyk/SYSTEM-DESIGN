@@ -43,7 +43,7 @@ class RunBenchmarkTest(unittest.TestCase):
         self.assertAlmostEqual(sm["kbps"], 3750)
         self.assertEqual((sm["stalls"], sm["stall_s"], sm["stall_pct"]), (2, 0.5, 12.5))
         self.assertEqual(sm["tiers"], ["T4", "T2"])
-        self.assertGreater(sm["probe_p95_ms"], 60)
+        self.assertAlmostEqual(sm["probe_p95_ms"], 69)  # the same p95 as plot.py
 
 
 CSV_HEAD = "t_s,tier,kbps,fps,stalls,stall_ms,loss_pct,rtt_ms,probe_ms,probes_lost\n"

@@ -31,6 +31,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from plot import percentile  # the same p95 as the graphs and summary.md
+
 HERE = Path(__file__).resolve().parent
 WARMUP = 5  # seconds of clean network before each recording
 NAME_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.")
@@ -90,14 +92,13 @@ def summarize(text):
     for r in rows:
         if r["tier"] and (not tiers or tiers[-1] != r["tier"]):
             tiers.append(r["tier"])
-    p95 = statistics.quantiles(probes, n=20)[-1] if len(probes) >= 2 else (probes[0] if probes else None)
     return {
         "rows": len(rows),
         "kbps": statistics.mean(kbps) if kbps else 0,
         "stalls": int(sum(nums("stalls"))),
         "stall_s": sum(stall_ms) / 1000,
         "stall_pct": 100 * sum(stall_ms) / (1000 * len(stall_ms)) if stall_ms else 0,
-        "probe_p95_ms": p95,
+        "probe_p95_ms": percentile(probes, 95),
         "tiers": tiers,
     }
 

@@ -93,18 +93,25 @@ The developer asked for a one-button flying game instead of the square-and-orbs 
 | Bench harness | `bench/scenarios.json` (6 scenarios x fixed:high / adaptive), `bench/run_benchmark.py` (Clumsy prompts, or `--netsim`), `/bench/mode`, `/bench/start`, `/bench/result` on the server, `web/bench.js` (`?bench=1`: one CSV row a second, saved in `bench/results/`) | Go tests (endpoints, `SetMode`), 4 Python tests; a real run here: 3 scenarios x 2 modes, 25s each |
 | Stall measurement | The page counts stalls from the frames it shows (gap over 200 ms), including a stall still going on | The browser's own freeze count missed a run that was frozen to the end and gave its 28s freeze to the next run; with the page's count, fixed T4 under a 3 Mbps cap shows 98% stalled, as it was |
 | netsim bandwidth cap | `rate=3mbps`: sent packets paced at the cap through a 200 ms queue, dropped when it is full; delayed packets now keep their order | 2 new tests |
+| Graphs | `bench/plot.py`: `stalls.png`, `latency.png` (fixed vs adaptive per scenario), `bitrate.png`, `tiers.png` (over time), `summary.csv` / `summary.md`. `run_benchmark.py` now prints the same p95 as the summary | 3 new Python tests (7 in all); the graphs checked by eye |
+| Full runs | All 6 scenarios x 2 modes, 90s each, with `--netsim` | Below |
 
-### Measured here (netsim, libx264, Xvfb, headless Chromium; 25s runs)
-| Scenario | Fixed T4: stalled | Adaptive: stalled | Adaptive tiers |
-|---|---|---|---|
-| clean | 0% | 0% | T4 |
-| 8% loss | 12% | 5% | T4 down to T0 |
-| 3 Mbps cap | 98% | 34% | T4 down to T0 |
+### Measured here (netsim, libx264, Xvfb, headless Chromium; 90s runs)
+| Scenario | Stalled: fixed T4 / adaptive | Stall reduction | Input-to-photon p95: fixed / adaptive | Adaptive bitrate (mean) |
+|---|---|---|---|---|
+| clean | 0% / 0% | - | 76 / 90 ms | 6.0 Mbps (stays T4) |
+| 3% loss | 1.6% / 0.8% | 52% | 163 / 130 ms | 3.0 Mbps (down to T0, back up to T4) |
+| 8% loss | 12.6% / 4.2% | 67% | 212 / 158 ms | 1.3 Mbps |
+| +100 ms round trip | 0% / 0% | - | 171 / 184 ms | 6.0 Mbps (stays T4) |
+| 3 Mbps cap | 98.4% / 20.3% | 79% | none got through / 228 ms | 1.5 Mbps |
+| 3% loss, +100 ms | 5.9% / 1.3% | 78% | 334 / 300 ms | 0.9 Mbps |
+
+Adaptive stalled 52-79% less in every impaired scenario that stalled, and kept input latency lower under loss. Delay alone causes no stalls, and adaptive rightly stays at T4 then. The two clean runs differ by 14 ms at p95 with the same settings, so latency differences of that size are noise. These are simulator numbers from this machine; the README's numbers will come from the laptop with Clumsy.
 
 ### Next
-1. `plot.py` (graphs), then the full runs (90s each).
-2. The laptop runs with Clumsy, for the README's numbers.
-3. M10: architecture diagram, results section, demo video.
+1. The laptop runs with Clumsy, for the README's numbers.
+2. M10: architecture diagram, results section, demo video.
 
 ### Open
+- Under the 3 Mbps cap, adaptive climbed back to T3 (3.5 Mbps, over the cap) twice and stalled each time (`tiers.png`): the step-up rule has no memory of a tier that just failed. A longer wait before retrying a tier that failed would fix it. Not changed yet: it would change the README's section 6 rules.
 - The split picture on the laptop (3 bands from different moments) is not solved: the CPU-encoder test (`-codec libx264`) will tell if NVENC causes it.
