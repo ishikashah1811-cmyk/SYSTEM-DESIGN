@@ -85,7 +85,26 @@ The developer asked for a one-button flying game instead of the square-and-orbs 
 | Lost presses | The browser sends a running flap count (`flaps`) in every input message; the game counts new flaps per page load (at most 3 per message), so a lost key-down is made up by the next message. The relay now passes `flaps` through | Relay and game tests; Chromium, 20 Space presses: 20/20 flaps clean, and 20/20 at 30% loss each way although only 13-14 key-downs arrived |
 | Shutdown fix | With `-netsim`, Ctrl+C hung the server: netsim wrapped the mDNS socket, Pion's mDNS reader spun on it and never closed. netsim now leaves port 5353 alone | A test that failed before the fix (server must close within 5s); the e2e runs stop cleanly |
 
-## Next: Day 4 (benchmarks, docs, demo)
-1. M9: benchmark harness: scenarios.json, run_benchmark.py, the page logs metrics to CSV, plot.py.
-2. Run fixed vs adaptive for the scenarios (with Clumsy on the laptop).
-3. M10: architecture diagram, README results, demo video.
+## Day 4: benchmarks, docs, demo (in progress)
+
+### Done
+| Part | What | How it was checked |
+|---|---|---|
+| Bench harness | `bench/scenarios.json` (6 scenarios x fixed:high / adaptive), `bench/run_benchmark.py` (Clumsy prompts, or `--netsim`), `/bench/mode`, `/bench/start`, `/bench/result` on the server, `web/bench.js` (`?bench=1`: one CSV row a second, saved in `bench/results/`) | Go tests (endpoints, `SetMode`), 4 Python tests; a real run here: 3 scenarios x 2 modes, 25s each |
+| Stall measurement | The page counts stalls from the frames it shows (gap over 200 ms), including a stall still going on | The browser's own freeze count missed a run that was frozen to the end and gave its 28s freeze to the next run; with the page's count, fixed T4 under a 3 Mbps cap shows 98% stalled, as it was |
+| netsim bandwidth cap | `rate=3mbps`: sent packets paced at the cap through a 200 ms queue, dropped when it is full; delayed packets now keep their order | 2 new tests |
+
+### Measured here (netsim, libx264, Xvfb, headless Chromium; 25s runs)
+| Scenario | Fixed T4: stalled | Adaptive: stalled | Adaptive tiers |
+|---|---|---|---|
+| clean | 0% | 0% | T4 |
+| 8% loss | 12% | 5% | T4 down to T0 |
+| 3 Mbps cap | 98% | 34% | T4 down to T0 |
+
+### Next
+1. `plot.py` (graphs), then the full runs (90s each).
+2. The laptop runs with Clumsy, for the README's numbers.
+3. M10: architecture diagram, results section, demo video.
+
+### Open
+- The split picture on the laptop (3 bands from different moments) is not solved: the CPU-encoder test (`-codec libx264`) will tell if NVENC causes it.

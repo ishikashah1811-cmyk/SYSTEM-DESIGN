@@ -203,3 +203,41 @@ func TestParseMode(t *testing.T) {
 		}
 	}
 }
+
+// Each benchmark run switches the mode and must start like a fresh server:
+// at the mode's first tier, with no memory of the last run.
+func TestSetModeStartsAfresh(t *testing.T) {
+	r := newRun(t, "T4", adaptive)
+	r.seconds(10, veryLoss) // down to T0 in the adaptive run
+	r.want("T0", "T2", "T0")
+
+	if err := r.c.SetMode(Mode{Fixed: encoder.Highest}); err != nil {
+		t.Fatal(err)
+	}
+	r.want("T4", "T2", "T0", "T4")
+	if got := r.c.Mode().String(); got != "fixed:T4" {
+		t.Fatalf("mode %s", got)
+	}
+	r.seconds(20, veryLoss) // fixed: stays
+	r.want("T4", "T2", "T0", "T4")
+
+	// Back to adaptive, at the same tier: the encoder still restarts.
+	if err := r.c.SetMode(adaptive); err != nil {
+		t.Fatal(err)
+	}
+	r.want("T4", "T2", "T0", "T4", "T4")
+	// The 2 reports after the restart are skipped, then 3 reports fill the
+	// window: the first step down comes at the 5th second, with no 5s gap
+	// or hold left over from the last run.
+	r.seconds(4, veryLoss)
+	r.want("T4", "T2", "T0", "T4", "T4")
+	r.seconds(1, veryLoss)
+	r.want("T2", "T2", "T0", "T4", "T4", "T2")
+
+	if last := r.tell[len(r.tell)-2]; last != "T4 mode: adaptive" {
+		t.Fatalf("listeners heard %q", last)
+	}
+	if _, err := ParseMode("fixed:T9"); err == nil {
+		t.Fatal("fixed:T9 parsed")
+	}
+}

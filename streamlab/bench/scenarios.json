@@ -1,0 +1,12 @@
+{
+  "seconds": 90,
+  "modes": ["fixed:high", "adaptive"],
+  "scenarios": [
+    {"name": "clean", "label": "clean network"},
+    {"name": "loss3", "label": "3% loss", "loss_pct": 3},
+    {"name": "loss8", "label": "8% loss", "loss_pct": 8},
+    {"name": "rtt100", "label": "+100 ms round trip", "rtt_ms": 100},
+    {"name": "bw3", "label": "3 Mbps cap", "rate_kbps": 3000},
+    {"name": "loss3-rtt100", "label": "3% loss, +100 ms", "loss_pct": 3, "rtt_ms": 100}
+  ]
+}

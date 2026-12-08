@@ -1,7 +1,8 @@
 // Package netsim makes the server's WebRTC socket behave like a bad network:
-// it drops packets in both directions and delays the ones it sends. It is a
-// development aid, for testing the ABR without Clumsy, or where Clumsy cannot
-// catch localhost traffic. The benchmarks use Clumsy (README section 1).
+// it drops packets in both directions, and delays the ones it sends and caps
+// their bandwidth. It is for testing the ABR without Clumsy, and a fallback
+// where Clumsy cannot catch localhost traffic (bench/run_benchmark.py
+// --netsim). Clumsy is the main tool (README section 1).
 package netsim
 
 import (
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,19 +22,29 @@ import (
 
 // Config is how bad the network is. The zero value is a perfect network.
 type Config struct {
-	LossPct float64       // drop this share of packets, in each direction
-	Delay   time.Duration // add this to every packet the server sends
+	LossPct  float64       // drop this share of packets, in each direction
+	Delay    time.Duration // add this to every packet the server sends
+	RateKbps float64       // the server sends at most this fast; 0 is no limit
 }
+
+// MaxQueue is how long a packet may wait for the bandwidth cap. Like a
+// router's buffer: when sending faster than the cap, the wait grows to this,
+// and then packets are dropped.
+const MaxQueue = 200 * time.Millisecond
 
 // On reports whether c changes anything.
-func (c Config) On() bool { return c.LossPct > 0 || c.Delay > 0 }
+func (c Config) On() bool { return c.LossPct > 0 || c.Delay > 0 || c.RateKbps > 0 }
 
 func (c Config) String() string {
-	return fmt.Sprintf("loss %.1f%% each way, +%v on sent packets", c.LossPct, c.Delay)
+	s := fmt.Sprintf("loss %.1f%% each way, +%v on sent packets", c.LossPct, c.Delay)
+	if c.RateKbps > 0 {
+		s += fmt.Sprintf(", sending capped at %.2f Mbps", c.RateKbps/1000)
+	}
+	return s
 }
 
-// Parse reads a config like "loss=5,delay=50ms". An empty string is a
-// perfect network.
+// Parse reads a config like "loss=5,delay=50ms,rate=3mbps". The rate is in
+// kbps unless it ends in "mbps". An empty string is a perfect network.
 func Parse(s string) (Config, error) {
 	var c Config
 	for _, part := range strings.Split(s, ",") {
@@ -49,14 +61,35 @@ func Parse(s string) (Config, error) {
 			}
 		case "delay":
 			c.Delay, err = time.ParseDuration(value)
+			if err == nil && c.Delay < 0 {
+				err = fmt.Errorf("negative")
+			}
+		case "rate":
+			c.RateKbps, err = parseRate(value)
 		default:
-			err = fmt.Errorf("unknown setting (use loss=<percent>, delay=<duration>)")
+			err = fmt.Errorf("unknown setting (use loss=<percent>, delay=<duration>, rate=<kbps>)")
 		}
 		if err != nil {
 			return Config{}, fmt.Errorf("netsim: %q: %w", part, err)
 		}
 	}
 	return c, nil
+}
+
+// parseRate reads "3000", "3000kbps" or "3mbps" as kbps.
+func parseRate(s string) (float64, error) {
+	s = strings.ToLower(s)
+	scale := 1.0
+	if v, ok := strings.CutSuffix(s, "mbps"); ok {
+		s, scale = v, 1000
+	} else {
+		s = strings.TrimSuffix(s, "kbps")
+	}
+	kbps, err := strconv.ParseFloat(s, 64)
+	if err == nil && kbps < 0 {
+		err = fmt.Errorf("negative")
+	}
+	return kbps * scale, err
 }
 
 // Net is a transport.Net, the network layer Pion uses, whose UDP sockets
@@ -101,7 +134,7 @@ func (n *Net) ListenUDP(network string, laddr *net.UDPAddr) (transport.UDPConn, 
 		return nil, err
 	}
 	if udp, ok := c.(*net.UDPConn); ok && (laddr == nil || laddr.Port != MDNSPort) {
-		return &Conn{UDPConn: udp, cfg: n.cfg}, nil
+		return newConn(udp, n.cfg), nil
 	}
 	return c, nil
 }
@@ -116,25 +149,49 @@ func (n *Net) ListenPacket(network, address string) (net.PacketConn, error) {
 		return c, nil
 	}
 	if udp, ok := c.(*net.UDPConn); ok {
-		return &Conn{UDPConn: udp, cfg: n.cfg}, nil
+		return newConn(udp, n.cfg), nil
 	}
 	return c, nil
 }
 
-// Conn is a UDP socket that drops and delays packets. Its other methods are
-// those of the socket it wraps.
+// Conn is a UDP socket that drops, delays and paces packets. Its other
+// methods are those of the socket it wraps.
 type Conn struct {
 	*net.UDPConn
 	cfg *atomic.Pointer[Config]
 
-	Dropped atomic.Int64 // packets dropped so far, both ways
+	Dropped atomic.Int64 // packets dropped so far, both ways (loss and a full queue)
+
+	mu        sync.Mutex
+	busyUntil time.Time    // when the bandwidth cap has sent everything queued so far
+	queue     chan delayed // sent packets waiting for their time, in order
+	start     sync.Once    // starts the goroutine that sends them
+	done      chan struct{}
+	closing   sync.Once
+}
+
+// delayed is a sent packet waiting for its time.
+type delayed struct {
+	at    time.Time
+	data  []byte
+	write func([]byte) (int, error)
+}
+
+func newConn(c *net.UDPConn, cfg *atomic.Pointer[Config]) *Conn {
+	return &Conn{UDPConn: c, cfg: cfg, queue: make(chan delayed, 4096), done: make(chan struct{})}
 }
 
 // Wrap returns c behaving as cfg says.
 func Wrap(c *net.UDPConn, cfg Config) *Conn {
 	p := &atomic.Pointer[Config]{}
 	p.Store(&cfg)
-	return &Conn{UDPConn: c, cfg: p}
+	return newConn(c, p)
+}
+
+// Close closes the socket and stops sending delayed packets.
+func (c *Conn) Close() error {
+	c.closing.Do(func() { close(c.done) })
+	return c.UDPConn.Close()
 }
 
 func (c *Conn) drop() bool {
@@ -145,19 +202,65 @@ func (c *Conn) drop() bool {
 	return false
 }
 
-// send sends b now, or after the delay. A dropped packet is reported as sent,
-// as it would be on a real network.
+// send sends b now, or later because of the delay or the bandwidth cap. A
+// dropped packet is reported as sent, as it would be on a real network.
 func (c *Conn) send(b []byte, write func([]byte) (int, error)) (int, error) {
 	if c.drop() {
 		return len(b), nil
 	}
-	delay := c.cfg.Load().Delay
-	if delay <= 0 {
+	cfg := c.cfg.Load()
+	if cfg.Delay <= 0 && cfg.RateKbps <= 0 && len(c.queue) == 0 {
 		return write(b)
 	}
-	late := append([]byte(nil), b...)
-	time.AfterFunc(delay, func() { write(late) })
+	now := time.Now()
+	at := now
+	if cfg.RateKbps > 0 {
+		// The packet leaves the bottleneck once everything before it and
+		// the packet itself have been sent at the capped rate.
+		c.mu.Lock()
+		begin := c.busyUntil
+		if begin.Before(now) {
+			begin = now
+		}
+		if begin.Sub(now) > MaxQueue {
+			c.mu.Unlock()
+			c.Dropped.Add(1) // the queue is full
+			return len(b), nil
+		}
+		bits := float64(len(b)) * 8
+		c.busyUntil = begin.Add(time.Duration(bits / cfg.RateKbps * float64(time.Millisecond)))
+		at = c.busyUntil
+		c.mu.Unlock()
+	}
+	c.start.Do(func() { go c.sendLater() })
+	select {
+	case c.queue <- delayed{at.Add(cfg.Delay), append([]byte(nil), b...), write}:
+	default:
+		c.Dropped.Add(1)
+	}
 	return len(b), nil
+}
+
+// sendLater sends the queued packets in order, each at its time.
+func (c *Conn) sendLater() {
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case p := <-c.queue:
+			if wait := time.Until(p.at); wait > 0 {
+				timer.Reset(wait)
+				select {
+				case <-timer.C:
+				case <-c.done:
+					return
+				}
+			}
+			p.write(p.data)
+		}
+	}
 }
 
 // The reads skip dropped packets.

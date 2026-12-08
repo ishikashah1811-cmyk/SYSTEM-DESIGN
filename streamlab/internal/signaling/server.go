@@ -18,6 +18,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -44,10 +45,14 @@ type Config struct {
 	// picks free ports, a different one each time.
 	ICEPort int
 
-	// NetSim, if set, makes the server's WebRTC socket drop and delay
-	// packets like a bad network, changeable while running at /netsim (a
-	// development aid; the benchmarks use Clumsy).
+	// NetSim, if set, makes the server's WebRTC socket drop, delay and
+	// pace packets like a bad network, changeable while running at /netsim
+	// (for testing, and for bench/run_benchmark.py --netsim; the main tool
+	// is Clumsy).
 	NetSim *netsim.Net
+
+	// BenchDir is where benchmark results are saved; default "bench/results".
+	BenchDir string
 
 	// LoopbackOnly makes WebRTC use only 127.0.0.1. Tests use it, so they
 	// need no network and cause no firewall prompts.
@@ -60,6 +65,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.WebDir == "" {
 		c.WebDir = "web"
+	}
+	if c.BenchDir == "" {
+		c.BenchDir = filepath.Join("bench", "results")
 	}
 	return c
 }
@@ -187,15 +195,31 @@ func (s *Server) tierMessage(t encoder.Tier, reason string) string {
 	return string(b)
 }
 
-// broadcast sends msg on every browser's control channel.
-func (s *Server) broadcast(msg string) {
+// broadcast sends msg on every browser's control channel, and returns how
+// many it went to.
+func (s *Server) broadcast(msg string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	n := 0
 	for sess := range s.sessions {
-		if sess.control.ReadyState() == webrtc.DataChannelStateOpen {
-			sess.control.SendText(msg)
+		if sess.control.ReadyState() == webrtc.DataChannelStateOpen && sess.control.SendText(msg) == nil {
+			n++
 		}
 	}
+	return n
+}
+
+// openControls returns how many browsers have their control channel open.
+func (s *Server) openControls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for sess := range s.sessions {
+		if sess.control.ReadyState() == webrtc.DataChannelStateOpen {
+			n++
+		}
+	}
+	return n
 }
 
 // onControl handles a message from a browser's control channel.
@@ -215,10 +239,14 @@ func (s *Server) onControl(msg []byte) {
 	}
 }
 
-// Handler returns the server's HTTP handler: /ws and the files of WebDir.
+// Handler returns the server's HTTP handler: /ws, /bench/..., /netsim (with
+// NetSim) and the files of WebDir.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.serveWS)
+	mux.HandleFunc("/bench/mode", s.serveBenchMode)
+	mux.HandleFunc("/bench/start", s.serveBenchStart)
+	mux.HandleFunc("/bench/result", s.serveBenchResult)
 	if s.cfg.NetSim != nil {
 		mux.HandleFunc("/netsim", s.serveNetSim)
 	}

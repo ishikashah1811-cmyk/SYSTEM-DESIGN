@@ -17,10 +17,11 @@ func pair(t *testing.T, cfg Config) (*Conn, *net.UDPConn) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { a.Close(); b.Close() })
 	a.SetReadBuffer(1 << 20)
 	b.SetReadBuffer(1 << 20)
-	return Wrap(a, cfg), b
+	sim := Wrap(a, cfg)
+	t.Cleanup(func() { sim.Close(); b.Close() })
+	return sim, b
 }
 
 func count(c *net.UDPConn, wait time.Duration) int {
@@ -90,7 +91,7 @@ func TestChangesWhileRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sim := &Conn{UDPConn: a, cfg: n.cfg}
+	sim := newConn(a, n.cfg)
 	_, peer := pair(t, Config{})
 	defer a.Close()
 	sim.WriteTo([]byte("x"), peer.LocalAddr())
@@ -115,7 +116,12 @@ func TestParse(t *testing.T) {
 	if c, err := Parse(""); err != nil || c.On() {
 		t.Fatalf("Parse(\"\") = %+v, %v", c, err)
 	}
-	for _, bad := range []string{"loss=x", "loss=150", "delay=5", "jitter=3"} {
+	for in, kbps := range map[string]float64{"rate=3mbps": 3000, "rate=500": 500, "rate=750kbps": 750, "rate=0": 0} {
+		if c, err := Parse(in); err != nil || c.RateKbps != kbps {
+			t.Errorf("Parse(%q) = %+v, %v; want %v kbps", in, c, err, kbps)
+		}
+	}
+	for _, bad := range []string{"loss=x", "loss=150", "delay=5", "delay=-1s", "jitter=3", "rate=fast", "rate=-1"} {
 		if _, err := Parse(bad); err == nil {
 			t.Errorf("Parse(%q) succeeded", bad)
 		}
@@ -151,5 +157,57 @@ func TestLeavesMDNSAlone(t *testing.T) {
 	p.Close()
 	if _, ok := p.(*net.UDPConn); !ok {
 		t.Fatalf("ListenPacket: the mDNS socket is a %T, want the real *net.UDPConn", p)
+	}
+}
+
+// Sending faster than the cap fills the queue; once a packet would wait over
+// MaxQueue, packets are dropped, like at a router.
+func TestCapsBandwidth(t *testing.T) {
+	sim, peer := pair(t, Config{RateKbps: 800}) // 100 KB/s: a 1000-byte packet takes 10ms
+	start := time.Now()
+	for range 50 {
+		sim.WriteTo(make([]byte, 1000), peer.LocalAddr())
+	}
+	got := count(peer, 150*time.Millisecond)
+	took := time.Since(start) - 150*time.Millisecond
+	// About MaxQueue / 10ms = 20 fit in the queue.
+	if got < 19 || got > 23 {
+		t.Fatalf("%d of 50 arrived, want about 21", got)
+	}
+	if int(sim.Dropped.Load())+got != 50 {
+		t.Fatalf("%d dropped + %d arrived != 50", sim.Dropped.Load(), got)
+	}
+	if took < 180*time.Millisecond {
+		t.Fatalf("%d packets of 1000 bytes took %v at 800 kbps", got, took)
+	}
+
+	// Below the cap, nothing is lost.
+	sim.Dropped.Store(0)
+	for range 20 {
+		sim.WriteTo(make([]byte, 1000), peer.LocalAddr())
+		time.Sleep(20 * time.Millisecond) // 400 kbps
+	}
+	if got := count(peer, 150*time.Millisecond); got != 20 || sim.Dropped.Load() != 0 {
+		t.Fatalf("%d of 20 arrived below the cap, %d dropped", got, sim.Dropped.Load())
+	}
+}
+
+// Delayed and paced packets keep their order: the video would suffer if
+// they did not.
+func TestKeepsOrder(t *testing.T) {
+	sim, peer := pair(t, Config{Delay: 5 * time.Millisecond, RateKbps: 50000})
+	for i := range 500 {
+		sim.WriteTo([]byte(strconv.Itoa(i)), peer.LocalAddr())
+	}
+	buf := make([]byte, 100)
+	for i := range 500 {
+		peer.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := peer.Read(buf)
+		if err != nil {
+			t.Fatalf("packet %d: %v", i, err)
+		}
+		if got := string(buf[:n]); got != strconv.Itoa(i) {
+			t.Fatalf("packet %d arrived as %q", i, got)
+		}
 	}
 }

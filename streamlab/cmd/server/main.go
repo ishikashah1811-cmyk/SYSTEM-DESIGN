@@ -27,13 +27,14 @@ func main() {
 	modeName := flag.String("mode", "adaptive", `"adaptive", or "fixed:<tier>" to stay at one tier (T0..T4, high, low)`)
 	abrLog := flag.String("abrlog", "", "write every ABR decision to this CSV file, for analysis")
 	icePort := flag.Int("iceport", 50000, "the UDP port for all WebRTC traffic (filter on it in Clumsy); 0 for free ports")
-	netSim := flag.String("netsim", "", `simulate a bad network without Clumsy, such as "loss=5,delay=50ms" or "loss=0"; change it while running at /netsim (a development aid)`)
+	netSim := flag.String("netsim", "", `simulate a bad network without Clumsy, such as "loss=5,delay=50ms,rate=3mbps" or "loss=0"; change it while running at /netsim`)
 	source := flag.String("source", encoder.SourceWindow, `"window" to capture the game, "test" for a test pattern, "x11" for the X11 screen (Linux)`)
 	codec := flag.String("codec", "h264_nvenc", `"h264_nvenc" (GPU) or "libx264" (CPU)`)
 	addr := flag.String("addr", "127.0.0.1:8080", "where to serve the page")
 	web := flag.String("web", "web", "folder with the browser client")
 	gameAddr := flag.String("game", "127.0.0.1:9000", "where the game listens for input")
 	inputLog := flag.String("inputlog", "", "write every input event to this CSV file, for analysis")
+	benchDir := flag.String("benchdir", filepath.Join("bench", "results"), "where benchmark runs are saved (bench/run_benchmark.py)")
 	flag.Parse()
 
 	tier, ok := encoder.TierByName(*tierName)
@@ -96,7 +97,7 @@ func main() {
 	}
 	log.Printf("abr: %s mode, starting at %s", mode, tier)
 
-	srv := signaling.NewServer(signaling.Config{Addr: *addr, WebDir: *web, ICEPort: *icePort, NetSim: sim}, pipe, relay, ctrl)
+	srv := signaling.NewServer(signaling.Config{Addr: *addr, WebDir: *web, ICEPort: *icePort, NetSim: sim, BenchDir: *benchDir}, pipe, relay, ctrl)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil {
 			log.Fatal(err)

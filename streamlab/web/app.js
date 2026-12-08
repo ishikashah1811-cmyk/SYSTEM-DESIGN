@@ -9,13 +9,15 @@
 // to the page).
 //
 // Page options: ?autoprobe=2000 probes every 2s from the start, ?overlay=0
-// hides the overlay. Press ` (backquote) to show or hide the overlay.
+// hides the overlay, ?bench=1 records benchmark runs (bench.js; it also
+// probes every 2s). Press ` (backquote) to show or hide the overlay.
 //
 // In the browser console, everything is under `streamlab`.
 
 import { Metrics, toReport } from "./metrics.js";
 import { LatencyProbe, PROBE_KEY } from "./latency-probe.js";
 import { Overlay } from "./overlay.js";
+import { BenchRecorder, FrameWatcher } from "./bench.js";
 
 const video = document.getElementById("video");
 const statusLine = document.getElementById("status");
@@ -25,6 +27,7 @@ const streamlab = (window.streamlab = {});
 // ---- Connection ----
 
 const state = { ws: "connecting", ice: "new", input: "waiting", control: "waiting" };
+const benchMode = params.get("bench") === "1";
 
 function showStatus() {
   statusLine.innerHTML = Object.entries(state)
@@ -86,10 +89,15 @@ function connect() {
 }
 
 // Messages from the server on the control channel.
+let tier = null; // the newest tier message
 function onControl(msg) {
   if (msg.type === "tier") {
     console.info("tier", msg);
+    tier = msg;
     overlay.setTier(msg);
+  } else if (msg.type === "bench") {
+    if (bench) bench.start(msg);
+    else console.info("bench run", msg.name, "not recorded: open the page with ?bench=1");
   }
 }
 
@@ -189,20 +197,32 @@ if (params.get("overlay") === "0") overlay.toggle();
 
 const probe = new LatencyProbe(video, () => sendInput({ type: "keydown", key: PROBE_KEY }));
 probe.onResult((r) => overlay.addLatency(r, probe.summary()));
-if (Number(params.get("autoprobe")) > 0) {
-  probe.auto(Number(params.get("autoprobe")));
+const autoprobe = Number(params.get("autoprobe")) || (benchMode ? 2000 : 0);
+if (autoprobe > 0) {
+  probe.auto(autoprobe);
   overlay.setProbeSummary(probe.summary(), true);
 }
+
+const bench = benchMode
+  ? new BenchRecorder({
+      probe,
+      frames: new FrameWatcher().watch(video),
+      getTier: () => tier,
+      onStatus: (text) => { state.bench = text; showStatus(); },
+    })
+  : null;
+if (bench) probe.onResult((r) => bench.addProbe(r));
 
 const pc = connect();
 const metrics = new Metrics(pc);
 metrics.onSample((s) => {
   overlay.addSample(s);
+  bench?.addSample(s);
   overlay.setProbeSummary(probe.summary(), probe.autoOn);
   const dc = streamlab.controlChannel;
   if (dc?.readyState === "open") dc.send(JSON.stringify(toReport(s, probe.summary().medianMs)));
 });
 metrics.start();
 
-Object.assign(streamlab, { metrics, probe, overlay });
+Object.assign(streamlab, { metrics, probe, overlay, bench });
 showStatus();

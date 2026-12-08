@@ -128,7 +128,46 @@ func newController(enc switcher, mode Mode, now func() time.Time) *Controller {
 }
 
 // Mode returns how the Controller picks the tier.
-func (c *Controller) Mode() Mode { return c.mode }
+func (c *Controller) Mode() Mode {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.mode
+}
+
+// StartTier is where mode m starts: its fixed tier, or the highest one.
+func StartTier(m Mode) encoder.Tier {
+	if m.Adaptive {
+		return encoder.Highest
+	}
+	return m.Fixed
+}
+
+// SetMode switches to mode m and starts again from StartTier(m), as if the
+// server had just started. The encoder restarts even if the tier stays the
+// same, so every benchmark run begins with a fresh stream.
+func (c *Controller) SetMode(m Mode) error {
+	start := StartTier(m)
+	now := c.now()
+	c.mu.Lock()
+	c.mode = m
+	c.window = nil
+	c.tierSince, c.lastChange, c.lastDown = now, time.Time{}, time.Time{}
+	c.settle = SettleReports // the restart can show as a short freeze
+	if c.log != nil {
+		fmt.Fprintf(c.log, "%d,%s,%s,,,,,,mode,starting at %s\n", now.UnixMilli(), m, start.Name, start.Name)
+	}
+	listeners := append([]func(encoder.Tier, string){}, c.listeners...)
+	c.mu.Unlock()
+
+	log.Printf("abr: mode %s, starting at %s", m, start)
+	if err := c.enc.Restart(start); err != nil {
+		return fmt.Errorf("abr: starting %s: %w", m, err)
+	}
+	for _, f := range listeners {
+		f(start, "mode: "+m.String())
+	}
+	return nil
+}
 
 // Tier returns the current tier.
 func (c *Controller) Tier() encoder.Tier { return c.enc.CurrentTier() }

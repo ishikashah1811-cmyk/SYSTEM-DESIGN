@@ -144,7 +144,7 @@ Each module has a clear interface so it can be built and tested independently.
 - Maintains a current tier and decides step up / step down (see section 6).
 - On decision: calls `encoder.Restart(newTier)`, notifies the client over `control` (so the overlay shows the tier), and logs the event.
 - Includes a **mode switch**: `adaptive` | `fixed:<tier>` for benchmarking.
-- **Interface:** `NewController(enc *encoder.Manager, mode Mode) *Controller`, `OnStats(s ClientStats)` (plus `ParseMode`, `OnTierChange(f)` which the signaling server uses to tell every browser, `Tier()`, and `SetLog(w)` for a per-report decision CSV, server flag `-abrlog`). Server flag `-mode adaptive` (default) or `-mode fixed:T4` / `fixed:high` / `fixed:low`.
+- **Interface:** `NewController(enc *encoder.Manager, mode Mode) *Controller`, `OnStats(s ClientStats)` (plus `ParseMode`, `OnTierChange(f)` which the signaling server uses to tell every browser, `Tier()`, `SetMode(m)` which the benchmarks use to switch mode and start again at the mode's first tier, and `SetLog(w)` for a per-report decision CSV, server flag `-abrlog`). Server flag `-mode adaptive` (default) or `-mode fixed:T4` / `fixed:high` / `fixed:low`.
 - After a tier change the next 2 reports are skipped: they still cover the old tier and the switch itself, which can show as a short freeze and must not trigger another step down.
 - **Done when:** under Clumsy loss the tier visibly steps down, and recovers after the network is clean for the hold time.
 
@@ -155,8 +155,10 @@ Each module has a clear interface so it can be built and tested independently.
 - **Done when:** overlay updates in real time without hurting playback performance.
 
 ### M9: Benchmark Harness (`bench/`)
-- `scenarios.json` defines scenarios: loss {0%, 3%, 8%}, delay {0, 100ms}, bandwidth cap {none, 3 Mbps}, each run for both `fixed:high` and `adaptive` modes (60-90s per run).
-- Clumsy is configured manually or via its CLI. `run_benchmark.py` prompts the operator to set the scenario, starts a run, and triggers the client (via a URL parameter like `?bench=1&mode=adaptive&duration=60`) to log metrics to CSV (download from the browser or POST to the server).
+- `scenarios.json` defines scenarios: clean, 3% loss, 8% loss, +100 ms round trip, a 3 Mbps cap, and 3% loss with +100 ms, each run for both `fixed:high` and `adaptive` modes (90s per run).
+- Clumsy is configured manually: `run_benchmark.py` says what to set for each scenario and when to press Clumsy's Stop and Start. With `--netsim` the server's simulator sets the network instead (start the server with `-netsim "loss=0"`).
+- Every run starts the same way: clean network, `POST /bench/mode` (the mode's first tier, a fresh stream), 5s warm-up, then the scenario's network and `POST /bench/start` (`name`, `seconds`). The server tells the page on `control` (`{"type":"bench","name","seconds","mode"}`); a page opened with `?bench=1` records one row a second (`web/bench.js`) and POSTs the CSV to `/bench/result?name=...`, which the server saves as `bench/results/<scenario>_<mode>.csv` (flag `-benchdir`). `run_benchmark.py` fetches it with `GET /bench/result?name=...` and prints a summary line.
+- CSV columns: `t_s, tier, width, height, fps, frames_shown, stalls, stall_ms, kbps, rtt_ms, jitter_ms, jitter_buffer_ms, loss_pct, packets_lost, freezes, freeze_ms, decode_ms, frames_dropped, nacks, plis, probe_ms, probes_lost`. **Stalls** are measured by the page from the frames it shows: a gap over 200 ms between frames is a stall, and the whole gap counts; a stall still going on counts as it goes. The browser's own `freezes` only count a freeze once it is over, so a run that ends frozen would look clean by them.
 - `plot.py` produces graphs with matplotlib: bitrate over time, freeze count/duration per scenario, p95 input latency per scenario, tier timeline, and fixed vs adaptive comparison bars.
 - **Done when:** `bench/results/` has CSVs and PNG graphs for all scenarios.
 
@@ -195,7 +197,7 @@ Modules: M2 (tiers), M3 (continuity across restarts), M7
 
 ### Day 4: Benchmarks, docs, demo
 Modules: M9, M10
-- [ ] Add `?bench=1` mode and CSV logging.
+- [x] Add `?bench=1` mode and CSV logging.
 - [ ] Run all scenarios for fixed vs adaptive (about 90s each). Save CSVs.
 - [ ] `plot.py` graphs. Write the results section with real numbers.
 - [ ] Record a demo video. Finalize the README (setup, architecture diagram, results, limitations).
@@ -274,7 +276,9 @@ In the browser: click the page, then Space, ArrowUp, W or a left click flaps the
 
 Server flags: `-source test` streams ffmpeg's test pattern instead of the game (`-source x11` captures an X11 screen on Linux), `-codec libx264` encodes on the CPU (no NVIDIA GPU), `-tier T0`..`T4` picks the quality (default T4), `-addr` and `-web` change where the page is served from. Stop with Ctrl+C.
 
-Server flags for day 3: `-mode adaptive|fixed:<tier>`, `-abrlog abr.csv` (every ABR decision), `-iceport 50000` (the one UDP port all WebRTC traffic uses), `-netsim "loss=8"` (a built-in bad network, changeable while running with `curl -d "loss=0" http://localhost:8080/netsim`; a development aid and a fallback if Clumsy cannot catch the traffic).
+Server flags for day 3: `-mode adaptive|fixed:<tier>`, `-abrlog abr.csv` (every ABR decision), `-iceport 50000` (the one UDP port all WebRTC traffic uses), `-netsim "loss=8"` (a built-in bad network: `loss=<percent>` each way, `delay=<duration>` and `rate=<kbps or Nmbps>` on what the server sends; changeable while running with `curl -d "loss=0" http://localhost:8080/netsim`; for testing, and a fallback if Clumsy cannot catch the traffic).
+
+Benchmarks (day 4), from the streamlab folder: run the game and the server as above (add `-netsim "loss=0"` for `--netsim`), open `http://localhost:8080/?bench=1` in Chrome and keep that tab in front, then `python bench/run_benchmark.py` (Clumsy) or `python bench/run_benchmark.py --netsim`. `--only loss3 bw3` and `--seconds 30` run less. Results land in `bench/results/`.
 
 **Clumsy usage:** all WebRTC traffic uses UDP port 50000, so use the filter `udp.SrcPort == 50000 or udp.DstPort == 50000`, then enable Lag / Drop / Bandwidth as per the scenario (tick both Inbound and Outbound). Note: since traffic is on localhost, make sure Clumsy's filter actually matches the WebRTC UDP traffic (check ports in Chrome's `chrome://webrtc-internals`).
 
