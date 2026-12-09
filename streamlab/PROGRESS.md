@@ -43,9 +43,9 @@ Of that, input -> game -> capture -> encode -> network (until the frame arrives)
 - The server receives the stats reports but does nothing with them yet (M7).
 - Pointer lock is not used: the game has no mouse-look, so it is not needed.
 
-## Day 3: adaptive bitrate (done here; Clumsy check on the laptop to do)
+## Day 3: adaptive bitrate (done)
 
-**Acceptance:** the stream degrades gracefully under impairment and recovers when it is removed, with no permanent freeze. Checked here with real packet loss from the built-in network simulator (`-netsim`), the real game on Xvfb and Chromium. Still to check on the laptop with Clumsy.
+**Acceptance:** the stream degrades gracefully under impairment and recovers when it is removed, with no permanent freeze. Checked here with real packet loss from the built-in network simulator (`-netsim`), the real game on Xvfb and Chromium. Clumsy was skipped (the developer's choice): the 4 rounds it was planned for were run with `-netsim` instead (below).
 
 ### Done
 | Part | What | How it was checked |
@@ -69,8 +69,20 @@ Of that, input -> game -> capture -> encode -> network (until the frame arrives)
 
 6 freezes in total, all during the loss; none after it. Reported loss stayed at 0-0.3%: NACK retransmissions recovered nearly all lost packets, so the freeze rule did the stepping down, not the loss rule.
 
+### The 4 rounds planned for Clumsy, run here with `-netsim` (9 Dec)
+Each round: bad network on, then off, then wait for T4. Adaptive mode, libx264, Xvfb, headless Chromium.
+
+| Round | On for | Lowest tier | Freezes (time frozen, longest) | Back to T4 after it was turned off |
+|---|---|---|---|---|
+| 3% loss | 40s | T3 | 3 (0.7s, 0.25s) | 3s |
+| 8% loss | 40s | T0 | 6 (1.6s, 0.45s) | 26s |
+| 100 ms delay | 40s | T4 (no change: round trip under 150 ms) | 0 | stayed at T4 |
+| 3 Mbps cap | 60s | T1 | 12 (12.7s, 5.1s) | 16s |
+
+Passes the acceptance: every round stepped down (or rightly stayed), came back to T4 once the network was clean, and the video was moving at 1280x720 after each one; no page errors. Under the cap it went T4 -> T3 -> T1 -> T2 -> T3 -> T1 -> T2: the retry of T3 is the open item in Day 4.
+
 ### Broken or open
-- Clumsy not tried yet (laptop). If it does not catch localhost traffic, `-netsim` is the fallback.
+- Clumsy not used: skipped at the developer's choice. `-netsim` makes the same 4 bad networks.
 - A switch costs one ffmpeg start (about 120 ms here; gdigrab + NVENC may take longer). If that counts as a freeze on the laptop, starting the new ffmpeg before stopping the old one would hide it.
 - With several browsers, all their reports feed one controller (the encoder is shared).
 
@@ -106,12 +118,12 @@ The developer asked for a one-button flying game instead of the square-and-orbs 
 | 3 Mbps cap | 98.4% / 20.3% | 79% | none got through / 228 ms | 1.5 Mbps |
 | 3% loss, +100 ms | 5.9% / 1.3% | 78% | 334 / 300 ms | 0.9 Mbps |
 
-Adaptive stalled 52-79% less in every impaired scenario that stalled, and kept input latency lower under loss. Delay alone causes no stalls, and adaptive rightly stays at T4 then. The two clean runs differ by 14 ms at p95 with the same settings, so latency differences of that size are noise. These are simulator numbers from this machine; the README's numbers will come from the laptop with Clumsy.
+Adaptive stalled 52-79% less in every impaired scenario that stalled, and kept input latency lower under loss. Delay alone causes no stalls, and adaptive rightly stays at T4 then. The two clean runs differ by 14 ms at p95 with the same settings, so latency differences of that size are noise. These are simulator numbers from this machine.
 
 ### Next
-1. The laptop runs with Clumsy, for the README's numbers.
+1. Decide where the README's numbers come from: these netsim runs, or the same runs on the laptop (`run_benchmark.py --netsim`, no Clumsy needed).
 2. M10: architecture diagram, results section, demo video.
 
 ### Open
 - Under the 3 Mbps cap, adaptive climbed back to T3 (3.5 Mbps, over the cap) twice and stalled each time (`tiers.png`): the step-up rule has no memory of a tier that just failed. A longer wait before retrying a tier that failed would fix it. Not changed yet: it would change the README's section 6 rules.
-- The split picture on the laptop (3 bands from different moments) is not solved: the CPU-encoder test (`-codec libx264`) will tell if NVENC causes it.
+- The split picture on the laptop (3 bands from different moments): not seen on 9 Dec with either encoder (libx264 or NVENC). Kept here in case it comes back.

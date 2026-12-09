@@ -171,7 +171,7 @@ Each module has a clear interface so it can be built and tested independently.
 
 ### Day 1: One-way stream working
 Modules: M1, M2, M3 (basic), M5 (basic version)
-- [ ] Install Go 1.22+, ffmpeg (full build), Clumsy, Python 3 + pygame. Confirm `ffmpeg -encoders | findstr nvenc` lists `h264_nvenc`.
+- [x] Install Go 1.22+, ffmpeg (full build), Clumsy, Python 3 + pygame. Confirm `ffmpeg -encoders | findstr nvenc` lists `h264_nvenc`. (Clumsy in the end not used: see Day 3.)
 - [x] Init repo, `go mod init`, add `pion/webrtc/v4` and `gorilla/websocket` (or `nhooyr.io/websocket`).
 - [x] M5: basic Pygame game (moving objects, window titled `StreamLab Game`).
 - [x] M2: ffmpeg manager with one default tier.
@@ -192,13 +192,13 @@ Modules: M2 (tiers), M3 (continuity across restarts), M7
 - [x] Define tiers in M2 and make restart seamless (continuous RTP seq/timestamps, keyframe on restart).
 - [x] `control` channel: client -> server stats every 1s, server -> client tier notifications.
 - [x] M7: rule-based controller with hysteresis and hold timers.
-- [ ] Test with Clumsy: 3% loss, 8% loss, 100ms delay, bandwidth throttle.
+- [x] Test with Clumsy: 3% loss, 8% loss, 100ms delay, bandwidth throttle. (Done with `-netsim` instead of Clumsy: see PROGRESS.md, Day 3.)
 - **Acceptance:** stream degrades gracefully under impairment and recovers when it is removed, with no permanent freeze. If live restart proves unstable, fall back to a simpler 3-tier version and note it.
 
 ### Day 4: Benchmarks, docs, demo
 Modules: M9, M10
 - [x] Add `?bench=1` mode and CSV logging.
-- [ ] Run all scenarios for fixed vs adaptive (about 90s each). Save CSVs. (Done with `--netsim` on the development machine; still to run on the laptop with Clumsy.)
+- [x] Run all scenarios for fixed vs adaptive (about 90s each). Save CSVs. (Done with `--netsim` on the development machine. A laptop run is optional: `run_benchmark.py --netsim` needs no Clumsy.)
 - [x] `plot.py` graphs.
 - [ ] Write the results section with real numbers.
 - [ ] Record a demo video. Finalize the README (setup, architecture diagram, results, limitations).
