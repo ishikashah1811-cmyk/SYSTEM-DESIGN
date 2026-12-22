@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>To-do</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="card">
+    <header>
+      <h1>To-do</h1>
+      <p class="sub" id="summary">Loading…</p>
+    </header>
+
+    <form id="add-form" autocomplete="off">
+      <input id="new-title" name="title" maxlength="200" placeholder="What needs doing?" aria-label="New task" required>
+      <button type="submit">Add</button>
+    </form>
+
+    <nav class="filters" aria-label="Filter tasks">
+      <button type="button" data-filter="all" class="active">All</button>
+      <button type="button" data-filter="active">Active</button>
+      <button type="button" data-filter="done">Done</button>
+    </nav>
+
+    <ul id="list" aria-live="polite"></ul>
+    <p id="empty" class="empty" hidden>Nothing here yet.</p>
+    <p id="error" class="error" role="alert" hidden></p>
+
+    <footer>
+      <button type="button" id="clear-done" class="link" hidden>Clear completed</button>
+      <span class="hint">Double-click a task to edit it</span>
+    </footer>
+  </main>
+
+  <p class="meta">Tasks reset when the app redeploys or sleeps · <span id="version"></span></p>
+
+  <script src="/app.js"></script>
+</body>
+</html>
