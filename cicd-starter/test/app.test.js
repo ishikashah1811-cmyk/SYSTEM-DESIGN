@@ -19,6 +19,12 @@ test("GET /health returns ok", async () => {
   assert.deepEqual(await res.json(), { status: "ok" });
 });
 
+test("GET /version returns the commit", async () => {
+  const res = await fetch(`${base}/version`);
+  assert.equal(res.status, 200);
+  assert.equal(typeof (await res.json()).commit, "string");
+});
+
 test("GET /api/greet uses the name param", async () => {
   const res = await fetch(`${base}/api/greet?name=Ada`);
   assert.deepEqual(await res.json(), { message: "Hello, Ada!" });

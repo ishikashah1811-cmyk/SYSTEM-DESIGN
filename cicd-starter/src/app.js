@@ -7,6 +7,10 @@ app.get("/health", (_req, res) => {
   res.json({ status: "ok" });
 });
 
+app.get("/version", (_req, res) => {
+  res.json({ commit: process.env.GIT_SHA || "dev" });
+});
+
 app.get("/api/greet", (req, res) => {
   const name = (req.query.name || "world").toString().slice(0, 50);
   res.json({ message: `Hello, ${name}!` });

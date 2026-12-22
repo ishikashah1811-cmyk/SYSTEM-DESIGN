@@ -5,7 +5,8 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 FROM node:22-alpine
-ENV NODE_ENV=production
+ARG GIT_SHA=dev
+ENV NODE_ENV=production GIT_SHA=$GIT_SHA
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
