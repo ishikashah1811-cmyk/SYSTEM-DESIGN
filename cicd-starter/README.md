@@ -1,6 +1,6 @@
 # cicd-starter
 
-Tiny Express API with a GitHub Actions CI/CD pipeline that builds a Docker image and pushes it to GitHub Container Registry (GHCR).
+A small to-do app (Express API + plain HTML/JS page at `/`) with a GitHub Actions CI/CD pipeline that builds a Docker image and pushes it to GitHub Container Registry (GHCR).
 
 ## Pipeline (`../.github/workflows/cicd-starter.yml`)
 
@@ -47,9 +47,22 @@ docker run -p 3000:3000 ghcr.io/ishikashah1811-cmyk/system-design/cicd-starter:l
 
 New packages on GHCR are private by default; make it public under the repo's **Packages → Package settings** if you want anyone to pull it.
 
+## To-do app
+
+Open `/` in a browser. Add, tick off, edit (double-click), delete and filter tasks.
+
+Tasks are kept in server memory, so they reset whenever the app restarts, redeploys or the Render free plan puts it to sleep. For permanent storage, swap `src/todos.js` for a database-backed store with the same methods.
+
 ## Endpoints
 
-- `GET /health` → `{ "status": "ok" }`
-- `GET /version` → `{ "commit": "<git sha>" }`
-- `GET /api/greet?name=Ada` → `{ "message": "Hello, Ada!" }`
-- `POST /api/sum` with `{ "numbers": [1, 2, 3] }` → `{ "sum": 6 }`
+| Method | Path | Does |
+|---|---|---|
+| GET | `/api/todos` | List tasks |
+| POST | `/api/todos` | Create `{ "title": "..." }` (1-200 chars) |
+| PATCH | `/api/todos/:id` | Update `{ "title"?: "...", "done"?: true }` |
+| DELETE | `/api/todos/:id` | Delete one |
+| DELETE | `/api/todos?done=true` | Clear completed |
+| GET | `/health` | `{ "status": "ok" }` |
+| GET | `/version` | `{ "commit": "<git sha>" }` |
+| GET | `/api/greet?name=Ada` | `{ "message": "Hello, Ada!" }` |
+| POST | `/api/sum` | `{ "numbers": [1, 2, 3] }` → `{ "sum": 6 }` |
